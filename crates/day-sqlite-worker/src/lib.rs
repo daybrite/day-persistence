@@ -104,14 +104,14 @@ mod os {
 // The page side of the channel (web/day-sql.js)
 // -------------------------------------------------------------------------------------------
 
-/// The app instance's end of the SharedArrayBuffer channel: one synchronous round trip of
+/// The app instance's end of the `SharedArrayBuffer` channel: one synchronous round trip of
 /// [`protocol`] bytes to the worker instance. Implemented by `web/day-sql.js`, the web module
 /// this crate ships; a driver encodes a [`protocol::Req`], calls, and decodes the reply.
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub mod channel {
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {
-        /// 1 while the day-sql worker is up and the SharedArrayBuffer channel is live.
+        /// 1 while the day-sql worker is up and the `SharedArrayBuffer` channel is live.
         fn day_sql_ready() -> i32;
         /// Send one request; answers the reply's byte length, or -1 with no channel.
         fn day_sql_call(req: *const u8, len: usize) -> f64;

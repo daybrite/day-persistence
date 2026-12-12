@@ -217,7 +217,7 @@ impl SqliteDriver for Sqlite {
                     trace: self.trace.is_some(),
                 })? {
                     WReply::Conn(id) => WebConn::Remote(id),
-                    other => return Err(web::unexpected(other)),
+                    other => return Err(web::unexpected(&other)),
                 }
             }
         };
@@ -528,7 +528,7 @@ impl SqliteConnection for RusqliteConn {
                 sql: sql.to_owned(),
             })? {
                 WReply::Ok => Ok(()),
-                other => Err(web::unexpected(other)),
+                other => Err(web::unexpected(&other)),
             },
         }
     }
@@ -545,7 +545,7 @@ impl SqliteConnection for RusqliteConn {
                 params: web::to_wire(params),
             })? {
                 WReply::Changes(n) => Ok(n),
-                other => Err(web::unexpected(other)),
+                other => Err(web::unexpected(&other)),
             },
         }
     }
@@ -576,7 +576,7 @@ impl SqliteConnection for RusqliteConn {
                     }
                     Ok(())
                 }
-                other => Err(web::unexpected(other)),
+                other => Err(web::unexpected(&other)),
             },
         }
     }
@@ -607,7 +607,7 @@ impl SqliteConnection for RusqliteConn {
                     }
                     Ok(())
                 }
-                other => Err(web::unexpected(other)),
+                other => Err(web::unexpected(&other)),
             },
         }
     }
@@ -755,7 +755,7 @@ mod web {
         }
     }
 
-    pub(super) fn unexpected(r: WReply) -> DbError {
+    pub(super) fn unexpected(r: &WReply) -> DbError {
         DbError::driver(format!("unexpected SQL worker reply: {r:?}"))
     }
 
@@ -808,24 +808,30 @@ mod web {
 
         /// The database's bytes: a plain SQLite file image, downloadable as a file. Flush
         /// (`ModelContainer::save`) first for an image that includes this turn's edits.
+        ///
+        /// # Errors
+        /// Returns the worker's error when the database cannot be read, or the channel fails.
         pub fn export_db(&self, name: &str) -> Result<Vec<u8>, DbError> {
             match channel::call(&WReq::Export {
                 name: name.to_string(),
             })? {
                 WReply::Bytes(b) => Ok(b),
-                other => Err(unexpected(other)),
+                other => Err(unexpected(&other)),
             }
         }
 
         /// Write a SQLite file image under `name` (an Open… flow's landing). A connection
         /// still open on that name is stale afterwards; close (drop) it before importing.
+        ///
+        /// # Errors
+        /// Returns the worker's error when the image cannot be written, or the channel fails.
         pub fn import_db(&self, name: &str, bytes: &[u8]) -> Result<(), DbError> {
             match channel::call(&WReq::Import {
                 name: name.to_string(),
                 bytes: bytes.to_vec(),
             })? {
                 WReply::Ok => Ok(()),
-                other => Err(unexpected(other)),
+                other => Err(unexpected(&other)),
             }
         }
 
@@ -838,6 +844,10 @@ mod web {
 
     impl Sqlite {
         /// The pool surface, when the worker channel is up.
+        ///
+        /// # Errors
+        /// Returns [`DbErrorKind::Unsupported`] when no SQL worker is running, as on a page
+        /// without cross-origin isolation.
         pub fn web_storage() -> Result<WebStorage, DbError> {
             if channel::ready() {
                 Ok(WebStorage)

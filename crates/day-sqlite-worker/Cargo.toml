@@ -23,7 +23,9 @@ license.workspace = true
 # imports swap for an in-memory fake), so the whole engine path is unit-testable without a
 # browser.
 
-[dependencies]
+# Only the native build logs (traced statements go to `log`); the wasm build hands them to
+# the worker page's console instead.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 log = { workspace = true }
 
 [build-dependencies]

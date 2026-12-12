@@ -405,3 +405,48 @@ fn trace_sql_reports_engine_frames_as_comments() {
         .expect("count");
     assert_eq!(left, 0, "the engine did cascade");
 }
+
+// --- untrusted SQL --------------------------------------------------------------------------
+
+/// A connection opened with `untrusted()` runs ordinary SQL but cannot reach any other file:
+/// `ATTACH` and `VACUUM INTO` (which attaches its target) both fail, and nothing is written
+/// at the target path. A default connection keeps both.
+#[test]
+fn an_untrusted_connection_cannot_reach_other_files() {
+    use day_persistence::{SqliteConnection, SqliteDriver};
+    let dir =
+        std::env::temp_dir().join(format!("day-persistence-untrusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("other.db");
+    let copy = dir.join("copy.db");
+    let mut conn = Sqlite::at(dir.join("app.db"))
+        .untrusted()
+        .open()
+        .expect("untrusted open");
+    conn.execute_batch("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1);")
+        .expect("ordinary SQL runs");
+    let mut n = 0;
+    conn.query("SELECT count(*) FROM t", &[], &mut |r| {
+        n = r.get(0).as_int().unwrap();
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    let attach = format!("ATTACH '{}' AS other", other.display());
+    assert!(conn.execute_batch(&attach).is_err(), "ATTACH is refused");
+    assert!(!other.exists(), "a refused ATTACH creates no file");
+    let vacuum = format!("VACUUM INTO '{}'", copy.display());
+    assert!(
+        conn.execute_batch(&vacuum).is_err(),
+        "VACUUM INTO is refused"
+    );
+    assert!(!copy.exists(), "a refused VACUUM INTO writes no file");
+    drop(conn);
+
+    let mut trusted = Sqlite::at(dir.join("app.db")).open().expect("trusted open");
+    trusted
+        .execute_batch(&attach)
+        .expect("a trusted connection attaches");
+    trusted.execute_batch("DETACH other").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

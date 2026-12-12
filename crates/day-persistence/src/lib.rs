@@ -441,6 +441,17 @@ impl SqliteConnection for Box<dyn SqliteConnection> {
     fn execute(&mut self, sql: &str, params: &[Value]) -> Result<u64, DbError> {
         (**self).execute(sql, params)
     }
+    // Forwarded, so a boxed connection keeps a driver's own transaction verbs instead of
+    // falling back to the trait's plain `BEGIN`/`COMMIT`/`ROLLBACK` statements.
+    fn begin(&mut self) -> Result<(), DbError> {
+        (**self).begin()
+    }
+    fn commit(&mut self) -> Result<(), DbError> {
+        (**self).commit()
+    }
+    fn rollback(&mut self) -> Result<(), DbError> {
+        (**self).rollback()
+    }
     fn query(
         &mut self,
         sql: &str,
@@ -3218,7 +3229,13 @@ impl ModelContainer {
     /// rebuild copies into). The fresh form carries every constraint inline; the upgrade
     /// paths produce the same enforced constraints by other means (a `NOT NULL DEFAULT`
     /// addition, a `day_uidx_` unique index), and the comparison treats them as equal.
+    ///
+    /// A required column carries the field's Rust default as its `DEFAULT` here too, the same
+    /// clause `ADD COLUMN` gives it, so a file has one shape whatever its history: an `INSERT`
+    /// that names only some columns (an app's own SQL, a sync engine's) fills the rest the same
+    /// way in a fresh file as in an upgraded one.
     fn create_table_named<M: Model>(&self, table_sql: &str) -> Result<(), DbError> {
+        let defaults = M::default_row();
         let cols: Vec<String> = self
             .declared_columns::<M>()
             .iter()
@@ -3229,6 +3246,14 @@ impl ModelContainer {
                     s.push_str(" PRIMARY KEY");
                 } else if c.not_null {
                     s.push_str(" NOT NULL");
+                    // A default with no SQL literal (a non-finite float) or a NULL one leaves
+                    // the column without a `DEFAULT`, as before; the constraint is unchanged.
+                    let default = Row::get(&defaults, d.index);
+                    if default != Value::Null
+                        && let Ok(literal) = sql_literal(&default)
+                    {
+                        let _ = write!(s, " DEFAULT {literal}");
+                    }
                 }
                 if c.unique && !d.pk {
                     s.push_str(" UNIQUE");

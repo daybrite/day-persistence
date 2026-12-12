@@ -153,7 +153,10 @@ fn the_derive_drives_the_container_end_to_end() {
         .find(|s| s.starts_with("CREATE TABLE \"trips\""))
         .expect("DDL issued");
     assert!(ddl.contains("\"id\" INTEGER PRIMARY KEY"), "{ddl}");
-    assert!(ddl.contains("\"name\" TEXT NOT NULL UNIQUE"), "{ddl}");
+    assert!(
+        ddl.contains("\"name\" TEXT NOT NULL DEFAULT '' UNIQUE"),
+        "{ddl}"
+    );
     assert!(ddl.contains("\"rating\" REAL"), "{ddl}");
     assert!(!ddl.contains("\"rating\" REAL NOT NULL"), "{ddl}");
     assert!(ddl.contains("\"note_text\" TEXT"), "{ddl}");

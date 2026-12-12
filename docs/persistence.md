@@ -345,7 +345,11 @@ platform keeps app data (`~/Library/Application Support/<id>`, `%LOCALAPPDATA%\<
 or a test sets it ([where app data lives](https://daybrite.dev/docs/how-to/guide-storage/#where-app-data-lives)). Name databases `.db`. Builder options: `.key(Secret)` for SQLCipher,
 `.cipher_migrate()` to accept an older cipher generation, `.wal(false)` to opt out of WAL, and
 `.with_init(|conn| …)`, a hook over the raw rusqlite connection for loadable extensions,
-custom SQL functions, and PRAGMAs the crate does not model.
+custom SQL functions, and PRAGMAs the crate does not model. `.untrusted()` confines a connection
+that runs SQL its owner did not write (day-lite's miniapps): no other file is reachable through
+it (`ATTACH`, and the `VACUUM INTO` that attaches its target, fail), defensive mode keeps the
+schema from being corrupted, and `trusted_schema` is off. It applies after `with_init`, so the
+hook cannot widen it; the web engine refuses an untrusted open rather than run unconfined.
 
 **`Recorder`** is always compiled: it answers queries from fixtures and records every statement,
 which makes persistence assertable with no database on disk (see Testing below).
@@ -378,7 +382,10 @@ migration**: an added column is `ALTER TABLE … ADD COLUMN`ed with its declared
 (`NOT NULL DEFAULT <the field's Rust default as an SQL literal>`; a nullable relation column
 with its `REFERENCES`), and a declared `unique` column gets a `day_uidx_{table}_{column}`
 unique index, since `ADD COLUMN` cannot carry `UNIQUE` (a fresh table keeps the constraint
-inline; the two are equivalent to the comparison). Every other difference is a **table
+inline; the two are equivalent to the comparison). A fresh table gives each required column the
+same `DEFAULT <the field's Rust default>`, so a file's shape does not depend on its history: an
+`INSERT` that names only some columns (an app's own SQL, a sync engine's) fills the rest the same
+way in a fresh file as in an upgraded one. Every other difference is a **table
 rebuild** following [SQLite's documented procedure](https://www.sqlite.org/lang_altertable.html#otheralter):
 the declared table is created beside the old one, the rows copied across (a required column
 that was nullable fills its `NULL`s from the Rust default; a missing one takes that default),

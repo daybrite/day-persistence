@@ -283,13 +283,39 @@ fn an_added_required_column_is_not_null_with_its_rust_default_and_unique_gets_an
     assert_eq!(by_name("label").3.as_deref(), Some("''"));
     assert_eq!(by_name("weight").3.as_deref(), Some("0.0"));
     assert!(!by_name("note").2, "an Option stays nullable");
-    // Fresh and upgraded agree on every enforced column constraint (a default is not one).
+    // Fresh and upgraded agree on every enforced column constraint, and on the defaults: a
+    // fresh file gives a required column the same `DEFAULT` an upgrade's `ADD COLUMN` does.
     let shape = |info: &[(String, String, bool, Option<String>, bool)]| {
         info.iter()
-            .map(|c| (c.0.clone(), c.1.clone(), c.2, c.4))
+            .map(|c| (c.0.clone(), c.1.clone(), c.2, c.3.clone(), c.4))
             .collect::<Vec<_>>()
     };
-    assert_eq!(shape(&up_info), shape(&table_info(&new, "tasks")));
+    let mut up_shape = shape(&up_info);
+    let mut new_shape = shape(&table_info(&new, "tasks"));
+    up_shape.sort();
+    new_shape.sort();
+    assert_eq!(up_shape, new_shape);
+    // So an INSERT naming only some columns fills the rest alike in both files.
+    for (i, conn) in [&up, &new].into_iter().enumerate() {
+        conn.execute(
+            &format!(
+                "INSERT INTO tasks (id, title, slug) VALUES ({}, 'partial', 'p{i}')",
+                90 + i
+            ),
+            [],
+        )
+        .expect("a partial INSERT fills the declared defaults");
+        let (count, label): (i64, String) = conn
+            .query_row(
+                &format!("SELECT count, label FROM tasks WHERE id = {}", 90 + i),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, label.as_str()), (0, ""));
+        conn.execute(&format!("DELETE FROM tasks WHERE id = {}", 90 + i), [])
+            .unwrap();
+    }
     // NULL is rejected either way…
     for conn in [&up, &new] {
         let err = conn

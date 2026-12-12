@@ -34,6 +34,8 @@ pub struct Sqlite {
     init: Option<InitHook>,
     /// The statement-trace sink (`trace_sql`).
     trace: Option<TraceFn>,
+    /// Confine the connection for SQL its owner did not write (`untrusted`).
+    untrusted: bool,
 }
 
 impl Sqlite {
@@ -43,6 +45,7 @@ impl Sqlite {
             #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             init: None,
             trace: None,
+            untrusted: false,
         }
     }
     pub fn at(path: impl Into<std::path::PathBuf>) -> Self {
@@ -93,6 +96,18 @@ impl Sqlite {
         self.opts.wal = on;
         self
     }
+    /// Confine the connection for SQL its owner did not write, such as a script a user
+    /// installed: no other database file can be reached through it (`ATTACH`, and the
+    /// `VACUUM INTO` that attaches its target, fail with "too many attached databases"), the
+    /// schema cannot be corrupted (`SQLITE_DBCONFIG_DEFENSIVE`: no `writable_schema`, no
+    /// shadow-table writes), and functions with side effects never run from inside the schema
+    /// (`trusted_schema` off). Applied after [`Sqlite::with_init`], so the hook cannot widen
+    /// it. Native only: the web engine refuses an untrusted open rather than run unconfined.
+    #[must_use]
+    pub fn untrusted(mut self) -> Self {
+        self.untrusted = true;
+        self
+    }
     /// The directory [`Sqlite::app_data`] resolves into, for apps that manage their document
     /// files there (numbering "Drawing 2", importing a picked file). Created lazily by
     /// `app_data`; this accessor only resolves it.
@@ -138,6 +153,33 @@ impl Sqlite {
     }
 }
 
+/// [`Sqlite::untrusted`]'s settings on an open connection. Each one is read back, so an engine
+/// that ignores a setting fails the open instead of running unconfined.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn confine(conn: &Connection) -> Result<(), DbError> {
+    use rusqlite::config::DbConfig;
+    use rusqlite::limits::Limit;
+    let fail = |what: &str, e: rusqlite::Error| DbError::driver(format!("confining ({what}): {e}"));
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(|e| fail("attached databases", e))?;
+    let defensive = conn
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| fail("defensive mode", e))?;
+    let trusted = conn
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(|e| fail("trusted schema", e))?;
+    let attached = conn
+        .limit(Limit::SQLITE_LIMIT_ATTACHED)
+        .map_err(|e| fail("attached databases", e))?;
+    if !defensive || trusted || attached != 0 {
+        return Err(DbError::new(
+            DbErrorKind::Unsupported,
+            "this SQLite cannot confine a connection for untrusted SQL",
+        ));
+    }
+    Ok(())
+}
+
 impl SqliteDriver for Sqlite {
     type Connection = RusqliteConn;
 
@@ -150,6 +192,12 @@ impl SqliteDriver for Sqlite {
             return Err(DbError::new(
                 DbErrorKind::Unsupported,
                 "this build has no encryption — the web engine does not include SQLCipher",
+            ));
+        }
+        if self.untrusted {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                "the web engine cannot confine a connection for untrusted SQL",
             ));
         }
         let conn = match &self.opts.location {
@@ -270,6 +318,9 @@ impl SqliteDriver for Sqlite {
         }
         if let Some(init) = &self.init {
             init(&conn);
+        }
+        if self.untrusted {
+            confine(&conn)?;
         }
         Ok(RusqliteConn {
             conn,

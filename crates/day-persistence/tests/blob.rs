@@ -145,7 +145,7 @@ fn the_ddl_declares_a_nullable_blob_column_last() {
         .find(|s| s.starts_with("CREATE TABLE \"photos\""))
         .expect("create table");
     assert!(
-        create.ends_with("\"stars\" INTEGER NOT NULL, \"data\" BLOB) STRICT"),
+        create.ends_with("\"stars\" INTEGER NOT NULL DEFAULT 0, \"data\" BLOB) STRICT"),
         "{create}"
     );
 }

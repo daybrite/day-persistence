@@ -61,7 +61,7 @@ day-spec = { workspace = true }
 # raw-wasm pipeline).
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
 # `functions` registers `day_fold` (exact Unicode case folding for CI predicates) at open.
-rusqlite = { workspace = true, optional = true, features = ["functions"] }
+rusqlite = { workspace = true, optional = true, features = ["functions", "limits"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 day-sqlite-worker = { workspace = true, optional = true }

@@ -69,7 +69,7 @@ worker.write(move |db| {
 }).await?; // acknowledged only after commit
 
 let mut changes = worker.observe(|db| {
-    db.query::<Trip>().sort(Trip::name().asc()).limit(200).live().try_collect()
+    db.query::<Trip>().sort(Trip::name().asc()).limit(200).try_collect()
 }).await?;
 while let Some(snapshot) = changes.next().await {
     let snapshot = snapshot?;
@@ -231,6 +231,34 @@ are what `Model::TABLE`, `Model::KEY` and `COLUMNS` carry, what `sqlite_master` 
 what `query_raw` takes in its table list. Raw SQL an app writes against those tables should
 quote them the same way; `day_persistence::ident(name)` gives the quoted form.
 
+### Keys the container hands out
+
+`#[model(id, auto)]` on an integer key lets the container choose it:
+
+```rust
+#[derive(Model, Clone, Default, PartialEq)]
+#[model(table = "history")]
+pub struct Visit {
+    #[model(id, auto)]
+    pub id: u64,
+    pub url: String,
+}
+
+let id = container.insert_auto(Visit { url, ..Default::default() })?;  // ModelId<Visit>
+```
+
+A fresh key is one above the largest of three numbers: the last key the file handed out for
+the table, the table's largest stored key, and its largest resident key. Deleting the newest
+rows, or clearing the table, never frees a key for reuse, so a key another record still names
+(a history entry, an install record, an undo step) always means the row it was given to.
+The file keeps each table's last key in `_day_sequence`, written in the same transaction as
+the rows. `container.next_key::<M>()` reserves a key without inserting: the shape a
+document app needs when it builds a group and its members before inserting them. It works
+for any integer-keyed model, but only an `auto` key keeps a deleted key retired in a session
+that hands out none, so a model that takes its keys from `next_key` marks its key `auto`
+too. Keys count per file, so a model that replicates between devices keeps `Uuid` keys
+instead.
+
 `derive(Model)` compiles on every target, the web included. A build that keeps its web tier
 on plain stores, without day-persistence in that target's graph at all, can swap the derive
 instead: `Observable` accepts `#[model(…)]`, reads `#[model(id)]` as the key, and ignores the
@@ -295,11 +323,35 @@ There is no automatic in-memory rollback or asynchronous save API.
 
 Use `try_get::<M>(id)` when absence and read failure have different meanings. It returns
 `Result<Option<Elem<M>>, DbError>`. The convenience `get` reports errors through `last_error`.
-For imports and exports, `query.try_collect()` returns a checked snapshot, fetching rows in
-batches. Keep UI lists bound to the query itself. `query.try_ids()` checks a query without
-loading its rows; `query.error()` exposes its read error. Failed queries preserve their last
+`try_get_value::<M>(id)` (and its convenience twin `get_value`) clones the row's value out
+instead, for code that wants the data rather than a binding. Keep UI lists bound to a live
+query; commands, imports and checks read once through the builder's one-shot terminals
+(see [Queries](#queries)). A live query's own `try_ids()` and `try_collect()` check its
+current result; `query.error()` exposes its read error. Failed queries preserve their last
 successful results. Call `query.refresh()` to retry a read after repairing a storage problem.
 Count queries provide corresponding `try_get`, `error`, and `refresh` methods.
+
+Rows are written by key or by predicate:
+
+```rust
+container.insert_new(Podcast { id, title, ..Default::default() })?;  // false: it existed
+container.put(episode)?;                    // Put::Inserted, Updated or Unchanged
+container.put_keeping(station, &["favorite", "added", "plays"])?;   // the user's columns stay
+let row = container.find_by::<Station>(Station::url().eq(url))?;    // a natural key's row
+container.delete_all::<Track>(ids)?;        // checked as one: denied means none deleted
+container.clear::<History>()?;              // every row, by each relation's rule
+```
+
+`put` inserts a row whose key is new and otherwise writes only the fields whose value
+differs, each through the front door (announced, folded into one `UPDATE` naming just those
+columns, undoable). Putting a row that is already current writes nothing, announces nothing,
+and gives a transaction participant nothing to record. `put_keeping` is the merge an import
+does: an existing row keeps its own value of each named field, and a name that is not a
+stored field is an error rather than a silent overwrite. Transient fields of a stored row keep
+their values under both. The same rule is available for a single field:
+`row.title().write_if_changed(title)` (the `WriteIfChanged` trait, in the prelude) writes and
+announces only when the value differs, so a refresh from a source that mostly repeats itself
+neither dirties rows nor wakes the bindings and queries that read them.
 
 `try_with_connection` flushes first and returns any failure without calling the closure.
 The older `with_connection` convenience panics if that preliminary save fails; it must not
@@ -471,6 +523,37 @@ let results = container.query_fn::<Trip>(move || {
 let unread = container.query::<Trip>().filter(Trip::done().eq(false)).live_count();
 label(move || unread.get().to_string());
 ```
+
+A query also runs once. The builder's terminals answer with one statement and install
+nothing, so a command that reads a set and acts on it leaves no live query behind to
+maintain (pending writes flush first with autosave, as for every read):
+
+```rust
+let ids = container.query::<Track>().filter(Track::folder().eq(id)).try_ids()?;
+let rows = container.query::<Feed>().sort(Feed::position().asc()).try_collect()?;
+let newest = container.query::<Visit>().sort(Visit::at().desc()).try_first()?;  // Option<Visit>
+let any = container.query::<Rule>().filter(Rule::folder().eq(id)).exists()?;
+let n = container.query::<Episode>().filter(Episode::played().eq(false)).count()?;
+let page = container.query::<Trip>().sort(Trip::name().asc()).limit(50).offset(100).try_ids()?;
+```
+
+`offset(n)` skips the first `n` results, live or once; counts report the window's size.
+The same builder deletes and edits sets:
+
+```rust
+container.query::<History>().filter(History::played().lt(cutoff)).delete()?;
+container.query::<Article>().filter(scope & Article::is_read().eq(false))
+    .update(|a| a.is_read().write(true))?;
+```
+
+`delete()` removes every match by each relation's rule, exactly as `delete` does for one
+row (cascades follow, nullified children let go, an undo stack can restore the lot), and is
+all or nothing on deny: if a `DeleteRule::Deny` relation still references any match,
+nothing is deleted. `update(edit)` runs `edit` on each match through the front door, so every
+write is announced, folded and undoable. Rows fault in batches and, with autosave on, each
+batch's writes flush before the next faults, so a set larger than the cache never has to be
+resident at once. Both decide the set before acting: an edit that moves a row out of the
+predicate does not change which rows are visited. Both return how many rows they acted on.
 
 ### The predicate vocabulary
 

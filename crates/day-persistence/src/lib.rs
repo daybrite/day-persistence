@@ -52,7 +52,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use day_model::Source;
 use day_model::{Identified, Key, Keyed, ModelId, Op, Store};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -105,7 +104,9 @@ pub use day_macros::observable_impls as __observable_impls;
 pub mod prelude {
     #[cfg(feature = "driver-rusqlite")]
     pub use crate::Sqlite;
-    pub use crate::{DeleteRule, Many, Model, ModelContainer, One, Recorder, Secret, schema};
+    pub use crate::{
+        DeleteRule, Many, Model, ModelContainer, One, Put, Recorder, Secret, WriteIfChanged, schema,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -984,6 +985,42 @@ pub trait Model: Identified + day_model::ApplyField + Clone + 'static {
     fn wire(reg: &mut Registrar<'_>) {
         let _ = reg;
     }
+    /// `#[model(id, auto)]`: rows may be inserted with [`ModelContainer::insert_auto`], which
+    /// writes a fresh key into the id field through [`Model::assign_key`].
+    const AUTO_KEY: bool = false;
+    /// Set the id field to `key`. Generated for `#[model(id, auto)]`; false when the field
+    /// cannot hold `key`, or for a model without `auto`.
+    fn assign_key(&mut self, key: u64) -> bool {
+        let _ = key;
+        false
+    }
+    /// Write the named fields of `from` into the resident row `key`, each as its own field
+    /// write: announced at the field's path, folded, and undoable (the prior value is
+    /// captured). Returns how many fields were written. Generated; the default replaces the
+    /// row with the fields applied and announces them without priors, which an undo stack
+    /// cannot invert.
+    fn write_fields(
+        store: Store<Keyed<Self>>,
+        key: u64,
+        from: &Self,
+        fields: &[&'static str],
+    ) -> usize {
+        let Some(mut row) = store.with_untracked(|k| k.get(key).cloned()) else {
+            return 0;
+        };
+        let mut written = Vec::with_capacity(fields.len());
+        for field in fields {
+            if let Some(value) = day_model::ApplyField::read_field(from, field)
+                && day_model::ApplyField::apply_field(&mut row, field, &*value)
+            {
+                written.push(*field);
+            }
+        }
+        if written.is_empty() || !store.merge_row(key, row, &written) {
+            return 0;
+        }
+        written.len()
+    }
 }
 
 /// `name` as a SQL identifier: double-quoted, an embedded `"` doubled. Quoted, any name
@@ -1425,6 +1462,9 @@ pub(crate) struct TableHooks {
     /// Bring this store under an undo history; captured here because the model type is known
     /// only at attach time.
     pub(crate) watch_undo: Rc<dyn Fn(&day_model::UndoStack)>,
+    /// `#[model(id, auto)]`: deleting rows records the table's key sequence, so a deleted
+    /// newest key is never handed out again.
+    pub(crate) auto_key: bool,
 }
 
 /// Why a durable transaction is being performed. Cache refreshes use `EXTERNAL_AUTHOR` and
@@ -1602,6 +1642,10 @@ pub(crate) struct ContainerInner {
     pub(crate) error: day_reactive::Signal<Option<String>>,
     /// Guards re-entrant flushes (a turn-end firing during an explicit save).
     flushing: Cell<bool>,
+    /// The key sequences [`ModelContainer::next_key`] has read or advanced, by table.
+    sequences: RefCell<HashMap<&'static str, KeySequence>>,
+    /// The file is known to hold `_day_sequence`, so a flush need not create it.
+    sequence_table: Cell<bool>,
 }
 
 /// An open database and the working-set caches over it. Clone is shallow: clones share the
@@ -1678,6 +1722,8 @@ impl ModelContainer {
                 reconciling: Cell::new(false),
                 error,
                 flushing: Cell::new(false),
+                sequences: RefCell::new(HashMap::new()),
+                sequence_table: Cell::new(false),
             }),
         };
 
@@ -2220,6 +2266,8 @@ impl ModelContainer {
             self.inner.data_version.set(self.file_data_version()?);
         }
         self.inner.refresh_pending.set(false);
+        // Another writer may have inserted rows above a cached sequence; read it again.
+        self.inner.sequences.borrow_mut().retain(|_, s| s.unsaved);
         self.inner.error.set_if_changed(None);
         Ok(())
     }
@@ -2788,6 +2836,7 @@ impl ModelContainer {
         self.inner.tables.borrow_mut().insert(
             store_id,
             TableHooks {
+                auto_key: M::AUTO_KEY,
                 table: M::TABLE,
                 name: TableName::of::<M>(),
                 key_cols: vec![M::KEY.to_string()],
@@ -3845,11 +3894,13 @@ impl ModelContainer {
     }
 
     fn flush(&self, dirty: &DirtyState) -> Result<Vec<(String, Vec<Value>)>, DbError> {
+        self.note_deleted_sequences(dirty)?;
         let capture = self.inner.participant.borrow().is_some();
-        let (stmts, changes) = self.fold(dirty, capture);
+        let (mut stmts, changes) = self.fold(dirty, capture);
         if stmts.is_empty() {
             return Ok(stmts);
         }
+        stmts.extend(self.sequence_statements());
         let mut conn = self.conn();
         let outer = self.inner.worker_transaction.get();
         if !outer {
@@ -3880,6 +3931,7 @@ impl ModelContainer {
             self.participant_rollback();
             return Err(error);
         }
+        self.sequences_saved();
         Ok(stmts)
     }
 
@@ -4893,24 +4945,8 @@ impl<M: Model> Query<M> {
     /// Returns the query's error when its last read failed, or the storage or decoding error of a
     /// row that cannot be read.
     pub fn try_collect(&self) -> Result<Vec<M>, DbError> {
-        let ids = self.try_ids()?;
-        let mut rows = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(64) {
-            self.container
-                .ensure_resident::<M>(&chunk.iter().map(|id| id.handle()).collect::<Vec<_>>())?;
-            #[expect(
-                clippy::redundant_closure_for_method_calls,
-                reason = "`Option::cloned` as a path is ambiguous between `Option<&T>` and `Option<&mut T>`, and naming the type fixes the reference lifetime"
-            )]
-            for id in chunk {
-                if let Some(row) = self.container.try_get::<M>(*id)?
-                    && let Some(value) = row.with_value_untracked(|v| v.cloned())
-                {
-                    rows.push(value);
-                }
-            }
-        }
-        Ok(rows)
+        let keys: Vec<u64> = self.try_ids()?.iter().map(|id| id.handle()).collect();
+        self.container.values_of::<M>(&keys)
     }
 
     /// The result ids, typed and in query order, as a tracked read: the caller re-runs when
@@ -5067,6 +5103,535 @@ impl<M: Model> QueryBuilder<'_, M> {
             state: self.container.install_state::<M>(&self.fetch, None, true),
             container: self.container.clone(),
             _p: std::marker::PhantomData,
+        }
+    }
+
+    /// Skip the first `n` results: with [`QueryBuilder::limit`], a page past the first.
+    #[must_use]
+    pub fn offset(mut self, n: usize) -> Self {
+        self.fetch = self.fetch.offset(n);
+        self
+    }
+
+    // --- one-shot terminals: run once, keep nothing live ----------------------------------
+
+    /// The matching ids, in query order, read once: nothing stays installed, so a command, an
+    /// import or a check costs one `SELECT` and leaves no query behind to maintain. Pending
+    /// writes flush first (with autosave), like every read.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn try_ids(self) -> Result<Vec<ModelId<M>>, DbError> {
+        Ok(self
+            .try_handles()?
+            .into_iter()
+            .map(ModelId::from_handle)
+            .collect())
+    }
+
+    /// The matching rows' values, in query order, read once and fetched in batches: the
+    /// one-shot [`Query::try_collect`].
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved, or the storage or
+    /// decoding error of a row that cannot be read.
+    pub fn try_collect(self) -> Result<Vec<M>, DbError> {
+        let container = self.container;
+        let keys = self.try_handles()?;
+        container.values_of::<M>(&keys)
+    }
+
+    /// The first match's id, or `None`: one `SELECT … LIMIT 1`.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn try_first_id(mut self) -> Result<Option<ModelId<M>>, DbError> {
+        self.fetch.limit = Some(self.fetch.limit.unwrap_or(1).min(1));
+        Ok(self
+            .try_handles()?
+            .first()
+            .map(|h| ModelId::from_handle(*h)))
+    }
+
+    /// The first match's value, or `None`.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved, or the storage or
+    /// decoding error of the row.
+    pub fn try_first(self) -> Result<Option<M>, DbError> {
+        let container = self.container;
+        match self.try_first_id()? {
+            Some(id) => container.try_get_value::<M>(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether anything matches: one `SELECT … LIMIT 1`.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn exists(self) -> Result<bool, DbError> {
+        Ok(self.try_first_id()?.is_some())
+    }
+
+    /// How many rows match, through the window: one `SELECT COUNT(*)`, read once. The live
+    /// form is [`QueryBuilder::live_count`].
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn count(self) -> Result<usize, DbError> {
+        self.container.settle_for_read()?;
+        self.container.count_fetch(M::TABLE, &self.fetch)
+    }
+
+    // --- set writes ----------------------------------------------------------------------
+
+    /// Delete every matching row, honoring each relation's delete rule exactly as
+    /// [`ModelContainer::delete`] does for one: cascades follow, nullified children let go,
+    /// and an installed undo stack can restore the lot. All or nothing on deny: when a
+    /// `DeleteRule::Deny` relation still references any matching row, nothing is deleted.
+    /// Returns how many rows were deleted; they leave the file at the next flush.
+    ///
+    /// # Errors
+    /// Returns a `Deny` error naming the relation, or the storage error when the rows cannot
+    /// be read.
+    pub fn delete(self) -> Result<usize, DbError> {
+        let container = self.container;
+        let keys = self.try_handles()?;
+        container.delete_handles::<M>(&keys)
+    }
+
+    /// Run `edit` on every matching row, through the front door: each write is announced,
+    /// folded and undoable like an edit the user made, so bindings, live queries and
+    /// transaction participants all see it. Rows fault in batches; with autosave on, each
+    /// batch's writes flush before the next faults, so a large set never has to be resident
+    /// at once. The set is decided before the first edit runs: an edit that moves a row in or
+    /// out of the predicate does not change which rows are visited. Returns how many rows
+    /// `edit` ran on.
+    ///
+    /// # Errors
+    /// Returns the storage error when the rows cannot be read or a batch cannot be saved.
+    pub fn update(self, mut edit: impl FnMut(day_model::Elem<M>)) -> Result<usize, DbError> {
+        let container = self.container;
+        let keys = self.try_handles()?;
+        let mut visited = 0;
+        let mut batches = keys.chunks(SET_WRITE_BATCH).peekable();
+        while let Some(batch) = batches.next() {
+            container.ensure_resident::<M>(batch)?;
+            for key in batch {
+                // The batch fault can evict rows of the batch that were already resident and
+                // clean; `try_get` faults such a row back on its own.
+                if let Some(row) = container.try_get::<M>(*key)? {
+                    edit(row);
+                    visited += 1;
+                }
+            }
+            if batches.peek().is_some() && container.inner.autosave.get() {
+                container.save()?;
+            }
+        }
+        Ok(visited)
+    }
+
+    fn try_handles(self) -> Result<Vec<u64>, DbError> {
+        self.container.settle_for_read()?;
+        self.container.answer_fetch(M::TABLE, &self.fetch)
+    }
+}
+
+/// How many rows [`QueryBuilder::update`] faults and edits between flushes.
+const SET_WRITE_BATCH: usize = 256;
+
+/// What [`ModelContainer::put`] did with the row it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// No row had the key; it was inserted.
+    Inserted,
+    /// The stored row differed in at least one written field; those fields were written.
+    Updated,
+    /// Every written field already held the given value: nothing was written or announced.
+    Unchanged,
+}
+
+/// A write that skips a value equal to the current one, for any two-way binding over a
+/// comparable value: `article.title().write_if_changed(title)`. An equal value announces
+/// nothing, so it neither dirties the row (no `UPDATE`, no transaction participant entry)
+/// nor wakes the bindings and live queries that read the field. Returns whether it wrote.
+pub trait WriteIfChanged<T> {
+    fn write_if_changed(&self, value: T) -> bool;
+}
+
+impl<T: PartialEq + 'static, B: day_reactive::Binding<T>> WriteIfChanged<T> for B {
+    fn write_if_changed(&self, value: T) -> bool {
+        if self.peek() == value {
+            return false;
+        }
+        self.write(value);
+        true
+    }
+}
+
+/// One table's key sequence ([`ModelContainer::next_key`]): the last key handed out, and
+/// whether the file has not recorded it yet.
+#[derive(Clone, Copy, Debug)]
+struct KeySequence {
+    last: u64,
+    unsaved: bool,
+}
+
+/// Integer keys from here up are the wide keys' handles (day-model's interner), not values.
+const WIDE_KEY_BASE: u64 = 1 << 63;
+
+impl ModelContainer {
+    /// With autosave, flush pending writes so a one-shot read answers with them; without it,
+    /// the read answers from the last save, as a live query does.
+    fn settle_for_read(&self) -> Result<(), DbError> {
+        if self.inner.autosave.get() && !self.inner.dirty.borrow().is_empty() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// The values of `keys`' rows, in order, faulted in batches; rows that do not exist are
+    /// skipped.
+    pub(crate) fn values_of<M: Model>(&self, keys: &[u64]) -> Result<Vec<M>, DbError> {
+        let store = self.cache::<M>();
+        let mut rows = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(64) {
+            self.ensure_resident::<M>(chunk)?;
+            for key in chunk {
+                // A batch fault may evict a row of the chunk that was resident before it;
+                // fault that one back alone.
+                if store.with_untracked(|k| k.get(*key).is_none()) {
+                    self.ensure_resident::<M>(&[*key])?;
+                }
+                if let Some(row) = store.with_untracked(|k| k.get(*key).cloned()) {
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// One row's value, cloned out of the cache (faulted in when it was not resident):
+    /// the read for code that wants the data rather than a binding. `Ok(None)` when no such
+    /// row exists.
+    ///
+    /// # Errors
+    /// Returns the storage or decoding error when the row cannot be read.
+    pub fn try_get_value<M: Model>(&self, id: impl Into<ModelId<M>>) -> Result<Option<M>, DbError> {
+        let h = id.into().handle();
+        self.ensure_resident::<M>(&[h])?;
+        Ok(self.cache::<M>().with_untracked(|k| k.get(h).cloned()))
+    }
+
+    /// [`ModelContainer::try_get_value`], reporting a read failure through
+    /// [`ModelContainer::last_error`] and answering `None`, like [`ModelContainer::get`].
+    pub fn get_value<M: Model>(&self, id: impl Into<ModelId<M>>) -> Option<M> {
+        match self.try_get_value::<M>(id) {
+            Ok(row) => row,
+            Err(error) => {
+                self.inner.error.set(Some(error.to_string()));
+                None
+            }
+        }
+    }
+
+    /// The first row matching `pred`, as a binding handle to write through: how a row is
+    /// found by a natural key (a URL, a feed address) rather than its id. `Ok(None)` when no
+    /// row matches; with several, the one with the lowest key.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn find_by<M: Model>(&self, pred: Pred) -> Result<Option<day_model::Elem<M>>, DbError> {
+        match self.query::<M>().filter(pred).try_first_id()? {
+            Some(id) => self.try_get::<M>(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Insert `row` unless a row with its key already exists, resident or only in the file.
+    /// Returns whether it inserted. The existing row is left exactly as it is.
+    ///
+    /// # Errors
+    /// Returns the storage error when the existing row cannot be looked up.
+    pub fn insert_new<M: Model>(&self, row: M) -> Result<bool, DbError> {
+        if self.try_get::<M>(row.handle())?.is_some() {
+            return Ok(false);
+        }
+        self.insert(row);
+        Ok(true)
+    }
+
+    /// Insert `row`, or bring the stored row with its key to `row`'s values. Only fields
+    /// whose value differs are written, each through the front door (announced, folded into
+    /// one `UPDATE` naming just those columns, undoable), so putting a row that is already
+    /// current writes and announces nothing. Transient fields of a stored row keep their
+    /// values.
+    ///
+    /// # Errors
+    /// Returns the storage error when the existing row cannot be read.
+    pub fn put<M: Model>(&self, row: M) -> Result<Put, DbError> {
+        self.put_keeping(row, &[])
+    }
+
+    /// [`ModelContainer::put`], except that an existing row keeps its own value of each field
+    /// named in `keep`: the merge an import does when the listener's or reader's own columns
+    /// (a favorite flag, a play position) must survive a refresh from the source. A new row
+    /// is inserted whole.
+    ///
+    /// # Errors
+    /// Returns an `Unsupported` error when `keep` names a field that is not a stored column of
+    /// `M` (a typo would otherwise silently overwrite it), or the storage error when the
+    /// existing row cannot be read.
+    pub fn put_keeping<M: Model>(&self, row: M, keep: &[&str]) -> Result<Put, DbError> {
+        if let Some(unknown) = keep
+            .iter()
+            .find(|f| !M::COLUMNS.iter().any(|c| c.field == **f))
+        {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                format!("`{unknown}` is not a stored field of `{}`", M::TABLE),
+            ));
+        }
+        let h = row.handle();
+        self.ensure_resident::<M>(&[h])?;
+        let store = self.cache::<M>();
+        let Some(old) = store.with_untracked(|k| k.get(h).map(Model::to_row)) else {
+            self.insert(row);
+            return Ok(Put::Inserted);
+        };
+        let new = row.to_row();
+        let changed: Vec<&'static str> = M::COLUMNS
+            .iter()
+            .enumerate()
+            .skip(1) // the key, equal by construction
+            .filter(|(i, c)| {
+                let (before, after) = (old.as_slice().get(*i), new.as_slice().get(*i));
+                // A blob that carries no pending bytes leaves the stored bytes alone.
+                let untouched_blob = c.lazy && after == Some(&Value::Null);
+                before != after && !untouched_blob && !keep.contains(&c.field)
+            })
+            .map(|(_, c)| c.field)
+            .collect();
+        if changed.is_empty() {
+            return Ok(Put::Unchanged);
+        }
+        M::write_fields(store, h, &row, &changed);
+        Ok(Put::Updated)
+    }
+
+    /// Delete every row of `M`'s table, by each relation's delete rule (the set form of
+    /// [`ModelContainer::delete`]). Returns how many rows were deleted.
+    ///
+    /// # Errors
+    /// Returns a `Deny` error naming the relation, or the storage error when the rows cannot
+    /// be read.
+    pub fn clear<M: Model>(&self) -> Result<usize, DbError> {
+        self.query::<M>().delete()
+    }
+
+    /// A fresh key for a new row of an integer-keyed model, never one handed out before: one
+    /// above the largest of the last key this file issued for the table, the table's largest
+    /// stored key and its largest resident key. Deleting the newest rows does not free their
+    /// keys for reuse, so a key another record still names (a history entry, an install
+    /// record, an undo step) always means the row it was given to. (Without
+    /// `#[model(id, auto)]`, that holds only once this session has handed out a key for the
+    /// table: an `auto` table records its sequence whenever it deletes.) The sequence is kept in
+    /// the `_day_sequence` table and written with the next flush. Keys are local to the file:
+    /// a model that replicates between devices needs `Uuid` keys instead.
+    ///
+    /// # Errors
+    /// Returns an `Unsupported` error for a model whose key is not an integer or whose table
+    /// is attached read-only, or the storage error when the sequence cannot be read.
+    pub fn next_key<M: Model>(&self) -> Result<u64, DbError> {
+        if M::KEY_SQL != SqlType::Integer || M::EXTERNAL {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                format!(
+                    "`{}` cannot hand out keys: it needs an integer key in a table of its own",
+                    M::TABLE
+                ),
+            ));
+        }
+        let cached = self.inner.sequences.borrow().get(M::TABLE).map(|s| s.last);
+        let last = match cached {
+            Some(last) => last,
+            None => self.stored_sequence::<M>()?,
+        };
+        let resident = self.cache::<M>().with_untracked(|k| {
+            k.items()
+                .iter()
+                .map(Identified::handle)
+                .filter(|h| *h < WIDE_KEY_BASE)
+                .max()
+                .unwrap_or(0)
+        });
+        let next = last
+            .max(resident)
+            .checked_add(1)
+            .filter(|k| *k < WIDE_KEY_BASE)
+            .ok_or_else(|| {
+                DbError::new(
+                    DbErrorKind::Unsupported,
+                    format!("`{}` has no integer keys left", M::TABLE),
+                )
+            })?;
+        self.inner.sequences.borrow_mut().insert(
+            M::TABLE,
+            KeySequence {
+                last: next,
+                unsaved: true,
+            },
+        );
+        Ok(next)
+    }
+
+    /// Insert `row` under a fresh key from [`ModelContainer::next_key`], written into its
+    /// `#[model(id, auto)]` field, and return the key.
+    ///
+    /// # Errors
+    /// Returns an `Unsupported` error for a model without `#[model(id, auto)]`, or the error
+    /// [`ModelContainer::next_key`] reports.
+    pub fn insert_auto<M: Model>(&self, mut row: M) -> Result<ModelId<M>, DbError> {
+        if !M::AUTO_KEY {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                format!("`{}` needs #[model(id, auto)] for insert_auto", M::TABLE),
+            ));
+        }
+        let key = self.next_key::<M>()?;
+        if !row.assign_key(key) {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                format!("key {key} does not fit `{}`'s id field", M::TABLE),
+            ));
+        }
+        let id = ModelId::from_handle(row.handle());
+        self.insert(row);
+        Ok(id)
+    }
+
+    /// The last key the file issued for `M`'s table, or its largest stored key when that is
+    /// higher (a file written before the table had a sequence). Reads only.
+    fn stored_sequence<M: Model>(&self) -> Result<u64, DbError> {
+        self.stored_sequence_of(M::TABLE, &TableName::of::<M>().sql(), M::KEY)
+    }
+
+    fn stored_sequence_of(&self, table: &str, table_sql: &str, key: &str) -> Result<u64, DbError> {
+        let mut last = 0u64;
+        let mut recorded = false;
+        self.conn().query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_day_sequence'",
+            &[],
+            &mut |_| recorded = true,
+        )?;
+        if recorded {
+            self.inner.sequence_table.set(true);
+            self.conn().query(
+                "SELECT last FROM _day_sequence WHERE table_name = ?",
+                &[Value::Text(table.into())],
+                &mut |row| {
+                    if let Ok(n) = row.get(0).as_int() {
+                        last = last.max(u64::try_from(n).unwrap_or(0));
+                    }
+                },
+            )?;
+        }
+        let key = ident(key);
+        self.conn().query(
+            &format!("SELECT {key} FROM {table_sql} ORDER BY {key} DESC LIMIT 1"),
+            &[],
+            &mut |row| {
+                if let Some(h) = value_to_handle(&row.get(0))
+                    && h < WIDE_KEY_BASE
+                {
+                    last = last.max(h);
+                }
+            },
+        )?;
+        Ok(last)
+    }
+
+    /// Before a flush deletes rows of an `auto` table whose sequence this session has not
+    /// read: read it now, while the file still holds the rows, and have the flush record it.
+    /// Otherwise deleting the newest rows would let their keys be handed out again, in this
+    /// session (where an undo can still bring a row back under its key) or a later one.
+    fn note_deleted_sequences(&self, dirty: &DirtyState) -> Result<(), DbError> {
+        let pending: Vec<(&'static str, String, String)> = {
+            let tables = self.inner.tables.borrow();
+            let sequences = self.inner.sequences.borrow();
+            let mut out: Vec<(&'static str, String, String)> = Vec::new();
+            for ((store, _), state) in &dirty.rows {
+                if *state != DirtyRow::Delete {
+                    continue;
+                }
+                if let Some(h) = tables.get(store)
+                    && h.auto_key
+                    && !sequences.contains_key(h.table)
+                    && !out.iter().any(|(t, ..)| *t == h.table)
+                {
+                    out.push((h.table, h.name.sql(), h.key_cols[0].clone()));
+                }
+            }
+            out
+        };
+        for (table, table_sql, key) in pending {
+            let last = self.stored_sequence_of(table, &table_sql, &key)?;
+            self.inner.sequences.borrow_mut().insert(
+                table,
+                KeySequence {
+                    last,
+                    unsaved: true,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The statements recording every key sequence advanced since the last flush.
+    fn sequence_statements(&self) -> Vec<(String, Vec<Value>)> {
+        let mut out: Vec<(String, Vec<Value>)> = self
+            .inner
+            .sequences
+            .borrow()
+            .iter()
+            .filter(|(_, s)| s.unsaved)
+            .map(|(table, s)| {
+                (
+                    "INSERT INTO _day_sequence (table_name, last) VALUES (?, ?) \
+                     ON CONFLICT(table_name) DO UPDATE SET last = max(last, excluded.last)"
+                        .to_string(),
+                    vec![
+                        Value::Text((*table).to_string()),
+                        Value::Int(i64::try_from(s.last).unwrap_or(i64::MAX)),
+                    ],
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.1[0].as_text().ok().cmp(&b.1[0].as_text().ok()));
+        if !out.is_empty() && !self.inner.sequence_table.get() {
+            out.insert(
+                0,
+                (
+                    "CREATE TABLE IF NOT EXISTS _day_sequence (\
+                     table_name TEXT PRIMARY KEY NOT NULL, last INTEGER NOT NULL)"
+                        .to_string(),
+                    Vec::new(),
+                ),
+            );
+        }
+        out
+    }
+
+    /// After a commit: the file now holds every sequence it was handed.
+    fn sequences_saved(&self) {
+        let mut sequences = self.inner.sequences.borrow_mut();
+        if !sequences.is_empty() {
+            self.inner.sequence_table.set(true);
+        }
+        for s in sequences.values_mut() {
+            s.unsaved = false;
         }
     }
 }
@@ -5278,6 +5843,8 @@ impl ModelContainer {
         self.refresh_resident()?;
         self.invalidate_relation_memos();
         self.requery_all();
+        self.inner.sequences.borrow_mut().retain(|_, s| s.unsaved);
+        self.inner.sequence_table.set(false);
         // The cache now equals the file; a later check_external should not re-merge for
         // whatever external commits this refresh already picked up.
         if self.inner.caps.external_changes {
@@ -5417,6 +5984,8 @@ impl ModelContainer {
         self.refresh_resident()?;
         self.invalidate_relation_memos();
         self.requery_all();
+        self.inner.sequences.borrow_mut().retain(|_, s| s.unsaved);
+        self.inner.sequence_table.set(false);
         // A commit matters even when it inserted only nonresident rows: count/projection
         // observers still need invalidation. Advance only after a successful merge so errors
         // remain retryable.
@@ -5858,47 +6427,16 @@ impl ModelContainer {
     /// re-checked rows the same way.
     fn answer_count(&self, state: &Rc<QueryState>) -> usize {
         let result = (|| {
-            if self.table_detached(state.table) {
-                return Ok(0);
-            }
             if let Some(raw) = &state.raw {
+                if self.table_detached(state.table) {
+                    return Ok(0);
+                }
                 return self
                     .select_ids_checked(&raw.sql, &raw.params)
                     .map(|ids| ids.len());
             }
             let fetch = state.set.borrow().fetch().clone();
-            let cap = fetch.limit.unwrap_or(usize::MAX);
-            let snapshot = self.sql_snapshot();
-            match compile_count(state.table, &fetch, &snapshot) {
-                Ok(q) => {
-                    let mut n = Ok(0_i64);
-                    self.conn().query(&q.sql, &q.params, &mut |row| {
-                        n = row.get(0).as_int();
-                    })?;
-                    Ok((n?.max(0) as usize).min(cap))
-                }
-                Err(CompileErr::NeedsFold) => {
-                    let (q, cols) = compile_fallback(state.table, &fetch, &snapshot)
-                        .map_err(|e| DbError::new(DbErrorKind::Unsupported, e.message()))?;
-                    let mut n = 0;
-                    self.conn().query(&q.sql, &q.params, &mut |row| {
-                        let values = (0..row.len()).map(|i| row.get(i)).collect::<Vec<_>>();
-                        if let Some(h) = value_to_handle(&values[0])
-                            && fetch.pred.eval(
-                                h,
-                                &FallbackRow {
-                                    cols: &cols,
-                                    values: &values,
-                                },
-                            )
-                        {
-                            n += 1;
-                        }
-                    })?;
-                    Ok(n.min(cap))
-                }
-                Err(e) => Err(DbError::new(DbErrorKind::Unsupported, e.message())),
-            }
+            self.count_fetch(state.table, &fetch)
         })();
         match result {
             Ok(n) => {
@@ -5911,6 +6449,59 @@ impl ModelContainer {
                 state.count.get()
             }
         }
+    }
+
+    /// Count `fetch`'s matches over `table` through the engine: one `SELECT COUNT(*)`, the
+    /// window applied to the answer (a windowed set's length is the count past the offset,
+    /// capped by the limit). The fallback form counts its re-checked rows the same way.
+    fn count_fetch(&self, table: &'static str, fetch: &Fetch) -> Result<usize, DbError> {
+        if self.table_detached(table) {
+            return Ok(0);
+        }
+        let snapshot = self.sql_snapshot();
+        match compile_count(table, fetch, &snapshot) {
+            Ok(q) => {
+                let mut n = Ok(0_i64);
+                self.conn().query(&q.sql, &q.params, &mut |row| {
+                    n = row.get(0).as_int();
+                })?;
+                Ok(fetch.window_count(n?.max(0) as usize))
+            }
+            Err(CompileErr::NeedsFold) => {
+                let mut n = 0;
+                self.fallback_scan(table, fetch, &snapshot, &mut |_| n += 1)?;
+                Ok(fetch.window_count(n))
+            }
+            Err(e) => Err(DbError::new(DbErrorKind::Unsupported, e.message())),
+        }
+    }
+
+    /// The fallback path for a driver without `day_fold`: select the candidates with the
+    /// columns the predicate reads, re-check each in memory, and hand the matching keys to
+    /// `found` in the query's order (the window is the caller's).
+    fn fallback_scan(
+        &self,
+        table: &'static str,
+        fetch: &Fetch,
+        snapshot: &SqlSnapshot,
+        found: &mut dyn FnMut(u64),
+    ) -> Result<(), DbError> {
+        let (q, cols) = compile_fallback(table, fetch, snapshot)
+            .map_err(|e| DbError::new(DbErrorKind::Unsupported, e.message()))?;
+        self.conn().query(&q.sql, &q.params, &mut |row| {
+            let values = (0..row.len()).map(|i| row.get(i)).collect::<Vec<_>>();
+            if let Some(h) = value_to_handle(&values[0])
+                && fetch.pred.eval(
+                    h,
+                    &FallbackRow {
+                        cols: &cols,
+                        values: &values,
+                    },
+                )
+            {
+                found(h);
+            }
+        })
     }
 
     /// Answer a query's fetch through the engine: the compiled form, the fallback form for
@@ -5946,38 +6537,32 @@ impl ModelContainer {
             && !self.inner.attached.borrow().iter().any(|a| a == alias)
     }
     fn answer_checked(&self, state: &Rc<QueryState>) -> Result<Vec<u64>, DbError> {
-        // Explicit detachment is a successful transition to an empty catalog, not an I/O error.
-        if self.table_detached(state.table) {
-            return Ok(Vec::new());
-        }
         if let Some(raw) = &state.raw {
+            // Explicit detachment is a successful transition to an empty catalog, not an I/O
+            // error.
+            if self.table_detached(state.table) {
+                return Ok(Vec::new());
+            }
             return self.select_ids_checked(&raw.sql, &raw.params);
         }
         let fetch = state.set.borrow().fetch().clone();
+        self.answer_fetch(state.table, &fetch)
+    }
+
+    /// Answer `fetch` over `table` through the engine: the compiled form, or the fallback
+    /// form for drivers without `day_fold`. The ids come back in the fetch's order and window.
+    fn answer_fetch(&self, table: &'static str, fetch: &Fetch) -> Result<Vec<u64>, DbError> {
+        // Explicit detachment is a successful transition to an empty catalog, not an I/O error.
+        if self.table_detached(table) {
+            return Ok(Vec::new());
+        }
         let snapshot = self.sql_snapshot();
-        match compile_fetch(state.table, &fetch, &snapshot) {
+        match compile_fetch(table, fetch, &snapshot) {
             Ok(q) => self.select_ids_checked(&q.sql, &q.params),
             Err(CompileErr::NeedsFold) => {
-                let (q, cols) = compile_fallback(state.table, &fetch, &snapshot)
-                    .map_err(|e| DbError::new(DbErrorKind::Unsupported, e.message()))?;
                 let mut ids = Vec::new();
-                self.conn().query(&q.sql, &q.params, &mut |row| {
-                    let values = (0..row.len()).map(|i| row.get(i)).collect::<Vec<_>>();
-                    if let Some(h) = value_to_handle(&values[0])
-                        && fetch.pred.eval(
-                            h,
-                            &FallbackRow {
-                                cols: &cols,
-                                values: &values,
-                            },
-                        )
-                    {
-                        ids.push(h);
-                    }
-                })?;
-                if let Some(limit) = fetch.limit {
-                    ids.truncate(limit);
-                }
+                self.fallback_scan(table, fetch, &snapshot, &mut |h| ids.push(h))?;
+                fetch.window(&mut ids);
                 Ok(ids)
             }
             Err(e) => Err(DbError::new(DbErrorKind::Unsupported, e.message())),

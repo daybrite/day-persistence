@@ -520,8 +520,18 @@ pub(crate) fn compile_fetch(
     // answers in the same order and a diff against the previous answer is meaningful.
     orders.push(format!("{t}.{key} ASC"));
     let _ = write!(sql, " ORDER BY {}", orders.join(", "));
-    if let Some(n) = fetch.limit {
-        let _ = write!(sql, " LIMIT {n}");
+    match (fetch.limit, fetch.offset) {
+        (Some(n), None) => {
+            let _ = write!(sql, " LIMIT {n}");
+        }
+        (Some(n), Some(skip)) => {
+            let _ = write!(sql, " LIMIT {n} OFFSET {skip}");
+        }
+        // SQLite takes OFFSET only after a LIMIT; a negative one is no limit.
+        (None, Some(skip)) => {
+            let _ = write!(sql, " LIMIT -1 OFFSET {skip}");
+        }
+        (None, None) => {}
     }
     Ok(SqlQuery { sql, params })
 }
@@ -560,7 +570,7 @@ pub(crate) fn compile_count(
 
 /// Compile the fallback form for a driver without `day_fold`: select the key and every column
 /// the predicate/sort reads, SQL-filter by the top-level `AND` conjuncts that compile exactly,
-/// keep the `ORDER BY` (so the fallback preserves the query's order), and leave the `LIMIT`
+/// keep the `ORDER BY` (so the fallback preserves the query's order), and leave the window
 /// to the caller, which applies it after the in-memory re-check.
 pub(crate) fn compile_fallback(
     table: &str,
@@ -1286,12 +1296,14 @@ impl Sort {
     }
 }
 
-/// A declared fetch: predicate, sort, window.
+/// A declared fetch: predicate, sort, window. The window is `offset` rows skipped, then at
+/// most `limit` kept, both counted in the sort's order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fetch {
     pub pred: Pred,
     pub sort: Vec<Sort>,
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 impl Default for Fetch {
@@ -1300,6 +1312,7 @@ impl Default for Fetch {
             pred: Pred::Always,
             sort: Vec::new(),
             limit: None,
+            offset: None,
         }
     }
 }
@@ -1325,6 +1338,30 @@ impl Fetch {
     pub fn limit(mut self, n: usize) -> Fetch {
         self.limit = Some(n);
         self
+    }
+    /// Skip the first `n` results (`OFFSET`): a page past the first. Without a sort the
+    /// order is the key's, so pages never overlap.
+    #[must_use]
+    pub fn offset(mut self, n: usize) -> Fetch {
+        self.offset = Some(n);
+        self
+    }
+
+    /// The window applied to a whole answer: what the fallback path, which filters in memory,
+    /// does after its re-check.
+    pub(crate) fn window<T>(&self, items: &mut Vec<T>) {
+        if let Some(skip) = self.offset {
+            items.drain(..skip.min(items.len()));
+        }
+        if let Some(limit) = self.limit {
+            items.truncate(limit);
+        }
+    }
+
+    /// The window applied to a count of the unwindowed matches.
+    pub(crate) fn window_count(&self, n: usize) -> usize {
+        n.saturating_sub(self.offset.unwrap_or(0))
+            .min(self.limit.unwrap_or(usize::MAX))
     }
 
     /// The columns a change must touch for this query's result to be able to move. Everything

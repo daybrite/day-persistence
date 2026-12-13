@@ -60,6 +60,8 @@ struct FieldDef {
     name: String,
     ty: String,
     key: bool,
+    /// `#[model(id, auto)]`: the key is handed out by the container (`insert_auto`).
+    auto: bool,
     skip: bool,
     // The #[model(…)] half; inert under a bare Observable.
     column: Option<String>,
@@ -154,6 +156,13 @@ fn expand_model(input: TokenStream) -> Result<String, String> {
             "Model: `{}`'s id field takes no codec — integer, Uuid and String keys store \
              in their canonical forms",
             def.name
+        ));
+    }
+
+    if let Some(f) = def.fields.iter().find(|f| f.auto && !f.key) {
+        return Err(format!(
+            "Model: `auto` on `{}` of `{}` belongs beside `id`: #[model(id, auto)]",
+            f.name, def.name
         ));
     }
 
@@ -604,6 +613,41 @@ fn emit_model(def: &StructDef, key: &FieldDef) -> Result<String, String> {
         )
     };
 
+    let auto_key = if key.auto {
+        format!(
+            "    const AUTO_KEY: bool = true;\n\
+             \x20   fn assign_key(&mut self, key: u64) -> bool {{\n\
+             \x20       match ::core::convert::TryInto::try_into(key).ok() {{\n\
+             \x20           Some(k) => {{ self.{} = k; true }}\n\
+             \x20           None => false,\n\
+             \x20       }}\n\
+             \x20   }}\n",
+            key.name
+        )
+    } else {
+        String::new()
+    };
+    // Each stored field written by label through the store's front door, so a partial
+    // update (`put`) is announced, folded and undoable field by field.
+    let mut write_arms = String::new();
+    for f in persisted.iter().filter(|f| !f.key) {
+        let _ = writeln!(
+            write_arms,
+            "                \"{}\" => store.write_field(id, \"{}\", ::core::clone::Clone::clone(&from.{})),",
+            f.name, f.name, f.name
+        );
+    }
+    let write_fields = format!(
+        "    fn write_fields(store: day_model::Store<day_model::Keyed<Self>>, key: u64, \
+         from: &Self, fields: &[&'static str]) -> usize {{\n\
+         \x20       let id = day_model::ModelId::<Self>::from_handle(key);\n\
+         \x20       let _ = (&store, &id, from);\n\
+         \x20       fields.iter().filter(|field| match **field {{\n{write_arms}\
+         \x20               _ => false,\n\
+         \x20           }}).count()\n\
+         \x20   }}\n"
+    );
+
     let key_sql = sql_type_expr(key);
     Ok(col_impl
         + &rel_trait
@@ -626,7 +670,7 @@ fn emit_model(def: &StructDef, key: &FieldDef) -> Result<String, String> {
          \x20   fn default_row() -> Vec<day_persistence::Value> {{\n\
          \x20       day_persistence::Model::to_row(&<Self as ::core::default::Default>::default())\n\
          \x20   }}\n\
-         {wire_fn}\
+         {wire_fn}{auto_key}{write_fields}\
          }}\n",
             key_col = key.column_name(),
         ))
@@ -956,13 +1000,14 @@ fn parse_field_options(items: Vec<Vec<TokenTree>>, f: &mut FieldDef) -> Result<(
         match item.as_slice() {
             [TokenTree::Ident(id)] => match id.to_string().as_str() {
                 "id" => f.key = true,
+                "auto" => f.auto = true,
                 "unique" => f.unique = true,
                 "index" => f.indexed = true,
                 "transient" => f.transient = true,
                 "json" => f.json = true,
                 other => {
                     return Err(format!(
-                        "unknown #[model] option on field `{}`: `{other}` (supported: id, unique, index, transient, json, column = \"…\", with = Codec)",
+                        "unknown #[model] option on field `{}`: `{other}` (supported: id, auto, unique, index, transient, json, column = \"…\", with = Codec)",
                         f.name
                     ));
                 }

@@ -1841,59 +1841,83 @@ impl ModelContainer {
     /// Returns a `Deny` error naming the relation when a deny rule still references the row, or the
     /// storage error when the check cannot read the file.
     pub fn delete<M: Model>(&self, id: impl Into<ModelId<M>>) -> Result<(), DbError> {
-        let h = id.into().handle();
+        self.delete_handles::<M>(&[id.into().handle()]).map(|_| ())
+    }
+
+    /// Delete `ids`' rows, all or nothing on deny: the batch form of
+    /// [`ModelContainer::delete`]. Every row is checked against the deny rules before any is
+    /// deleted. Returns how many rows were deleted.
+    ///
+    /// # Errors
+    /// Returns a `Deny` error naming the relation when a deny rule still references one of the
+    /// rows, or the storage error when the check cannot read the file.
+    pub fn delete_all<M: Model>(
+        &self,
+        ids: impl IntoIterator<Item = impl Into<ModelId<M>>>,
+    ) -> Result<usize, DbError> {
+        let keys: Vec<u64> = ids.into_iter().map(|id| id.into().handle()).collect();
+        self.delete_handles::<M>(&keys)
+    }
+
+    pub(crate) fn delete_handles<M: Model>(&self, keys: &[u64]) -> Result<usize, DbError> {
         let store = self.cache::<M>();
         let rels: Vec<Rc<ToOneRel>> = self.inner.relations.borrow().iter().cloned().collect();
-        for r in rels
-            .iter()
-            .filter(|r| r.parent_store == store.store_id() && r.delete == DeleteRule::Deny)
-        {
-            let n = r.children_of(h).len();
-            if n > 0 {
-                return Err(DbError::new(
-                    DbErrorKind::Deny,
-                    format!(
-                        "`{}` row still referenced by {n} `{}` row(s) through `{}` — \
-                         delete or reparent them first",
-                        M::TABLE,
-                        r.fk_field,
-                        r.parent_field
-                    ),
-                ));
-            }
-        }
         let joins: Vec<Rc<JoinRel>> = self.inner.joins.borrow().iter().cloned().collect();
-        for r in joins.iter().filter(|r| {
-            (r.a_store == store.store_id() && r.a_delete == DeleteRule::Deny)
-                || (r.b_store == store.store_id() && r.b_delete.get() == DeleteRule::Deny)
-        }) {
-            let forward = r.a_store == store.store_id();
-            let n = r.members_of(h, forward).len();
-            if n > 0 {
-                return Err(DbError::new(
-                    DbErrorKind::Deny,
-                    format!(
-                        "`{}` row still holds {n} membership(s) through `{}` — unlink them \
-                         first",
-                        M::TABLE,
-                        if forward {
-                            r.a_field
-                        } else {
-                            r.b_field.get().unwrap_or(r.a_field)
-                        }
-                    ),
-                ));
+        for &h in keys {
+            for r in rels
+                .iter()
+                .filter(|r| r.parent_store == store.store_id() && r.delete == DeleteRule::Deny)
+            {
+                let n = r.children_of(h).len();
+                if n > 0 {
+                    return Err(DbError::new(
+                        DbErrorKind::Deny,
+                        format!(
+                            "`{}` row still referenced by {n} `{}` row(s) through `{}` — \
+                             delete or reparent them first",
+                            M::TABLE,
+                            r.fk_field,
+                            r.parent_field
+                        ),
+                    ));
+                }
+            }
+            for r in joins.iter().filter(|r| {
+                (r.a_store == store.store_id() && r.a_delete == DeleteRule::Deny)
+                    || (r.b_store == store.store_id() && r.b_delete.get() == DeleteRule::Deny)
+            }) {
+                let forward = r.a_store == store.store_id();
+                let n = r.members_of(h, forward).len();
+                if n > 0 {
+                    return Err(DbError::new(
+                        DbErrorKind::Deny,
+                        format!(
+                            "`{}` row still holds {n} membership(s) through `{}` — unlink them \
+                             first",
+                            M::TABLE,
+                            if forward {
+                                r.a_field
+                            } else {
+                                r.b_field.get().unwrap_or(r.a_field)
+                            }
+                        ),
+                    ));
+                }
             }
         }
         // The delete works resident or not (a value-free Delete folds to one statement),
         // but an installed undo stack needs the row to invert it.
         if day_model::record_capture_active() {
-            let _ = self.ensure_resident::<M>(&[h]);
+            for chunk in keys.chunks(256) {
+                let _ = self.ensure_resident::<M>(chunk);
+            }
         }
-        store.restructure("delete", Op::Delete, h, |k| {
-            k.remove(h);
-        });
-        Ok(())
+        for &h in keys {
+            store.restructure("delete", Op::Delete, h, |k| {
+                k.remove(h);
+            });
+        }
+        Ok(keys.len())
     }
 
     /// Create (once) a generated join table: the pair as the primary key, a foreign key per
@@ -1995,6 +2019,7 @@ impl ModelContainer {
         };
         let (pc, cc) = (ident(parent_col), ident(child_col));
         let hooks = crate::TableHooks {
+            auto_key: false,
             table,
             name: TableName::plain(table),
             key_cols: vec![parent_col.to_string(), child_col.to_string()],

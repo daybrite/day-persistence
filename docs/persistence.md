@@ -435,9 +435,12 @@ migration**: an added column is `ALTER TABLE … ADD COLUMN`ed with its declared
 with its `REFERENCES`), and a declared `unique` column gets a `day_uidx_{table}_{column}`
 unique index, since `ADD COLUMN` cannot carry `UNIQUE` (a fresh table keeps the constraint
 inline; the two are equivalent to the comparison). A fresh table gives each required column the
-same `DEFAULT <the field's Rust default>`, so a file's shape does not depend on its history: an
-`INSERT` that names only some columns (an app's own SQL, a sync engine's) fills the rest the same
-way in a fresh file as in an upgraded one. Every other difference is a **table
+same `DEFAULT <the field's Rust default>`, so an `INSERT` that names only some columns (an app's
+own SQL, a sync engine's) fills the rest the same way in a fresh file as in an upgraded one.
+Tables created before fresh tables carried these defaults keep their required columns without
+one: the comparison does not read column defaults, so a large library is never copied only
+to add them. SQL that may run against such a file names every
+required column, as the model API's own writes always do. Every other difference is a **table
 rebuild** following [SQLite's documented procedure](https://www.sqlite.org/lang_altertable.html#otheralter):
 the declared table is created beside the old one, the rows copied across (a required column
 that was nullable fills its `NULL`s from the Rust default; a missing one takes that default),

@@ -44,6 +44,47 @@ pub fn model(input: TokenStream) -> TokenStream {
     finish(expand_model(input))
 }
 
+/// `#[derive(FromRow)]`: decode a result row into the struct, one column per field in
+/// declaration order, each the way a model field decodes (a stored `NULL` reads as the
+/// field's default). `#[model(with = Codec)]` and `#[model(json)]` select a codec, and
+/// `#[model(transient)]` leaves a field at its default without reading a column.
+#[proc_macro_derive(FromRow, attributes(model))]
+pub fn from_row(input: TokenStream) -> TokenStream {
+    finish(expand_from_row(input))
+}
+
+fn expand_from_row(input: TokenStream) -> Result<String, String> {
+    let def = parse_struct(input)?;
+    let mut fields = String::new();
+    let mut column = 0usize;
+    for f in &def.fields {
+        if f.skip || f.transient {
+            let _ = writeln!(
+                fields,
+                "            {}: ::core::default::Default::default(),",
+                f.name
+            );
+        } else {
+            let _ = writeln!(
+                fields,
+                "            {}: {},",
+                f.name,
+                decode_expr(f, column)
+            );
+            column += 1;
+        }
+    }
+    Ok(format!(
+        "impl day_persistence::FromRow for {name} {{\n\
+         \x20   fn from_row(row: &dyn day_persistence::Row) \
+         -> ::core::result::Result<Self, day_persistence::DbError> {{\n\
+         \x20       ::core::result::Result::Ok({name} {{\n{fields}        }})\n\
+         \x20   }}\n\
+         }}\n",
+        name = def.name,
+    ))
+}
+
 fn finish(result: Result<String, String>) -> TokenStream {
     match result {
         Ok(out) => out
@@ -376,17 +417,23 @@ fn emit_model(def: &StructDef, key: &FieldDef) -> Result<String, String> {
     // take self): method-call syntax finds the trait, path syntax finds these.
     let mut cols = String::new();
     for f in &persisted {
-        let encode = match codec(f) {
-            Some(codec) => format!(
-                "<{codec} as day_persistence::ValueCodec<{}>>::to_sqlite_value",
-                f.ty
+        let (encode, decode) = match codec(f) {
+            Some(codec) => (
+                format!(
+                    "<{codec} as day_persistence::ValueCodec<{}>>::to_sqlite_value",
+                    f.ty
+                ),
+                format!("day_persistence::decode_codec::<{codec}, {}>", f.ty),
             ),
-            None => format!("day_persistence::encode_column::<{}>", f.ty),
+            None => (
+                format!("day_persistence::encode_column::<{}>", f.ty),
+                format!("day_persistence::decode_column::<{}>", f.ty),
+            ),
         };
         let _ = write!(
             cols,
             "    pub fn {}() -> day_persistence::Col<{}> {{\n\
-             \x20       day_persistence::Col::new({:?}, \"{}\", {table:?}, {encode})\n\
+             \x20       day_persistence::Col::new({:?}, \"{}\", {table:?}, {encode}, {decode})\n\
              \x20   }}\n",
             f.name,
             f.ty,

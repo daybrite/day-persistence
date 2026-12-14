@@ -63,11 +63,13 @@ pub use worker::{
 
 mod queries;
 pub use queries::{
-    Col, Delta, Deps, Fetch, FtsRef, GeoRect, GeoRef, Pred, Quant, RelatedDep, RelationCol,
-    ResultSet, RowView, SetChange, Sort, compare_values, encode_column, rank,
+    Agg, Col, Delta, Deps, Fetch, FtsRef, GeoRect, GeoRef, Pred, Quant, RelatedDep, RelationCol,
+    ResultSet, RowView, SelectExpr, SetChange, Sort, compare_values, count, count_where,
+    decode_codec, decode_column, encode_column, rank,
 };
 use queries::{
     CompileErr, FtsSql, RelSql, SqlIndex, compile_count, compile_fallback, compile_fetch,
+    compile_select,
 };
 
 mod blob;
@@ -91,7 +93,7 @@ pub use rusqlite_driver::WebStorage;
 /// The derive for the [`Model`] trait (the two share a name, so `use day_persistence::Model`
 /// brings both): everything `#[derive(Observable)]` generates plus the schema half.
 /// `#[model(id)]` marks the key; docs/persistence.md lists the field and struct options.
-pub use day_persistence_macros::Model;
+pub use day_persistence_macros::{FromRow, Model};
 
 // `#[derive(Model)]` expands its observable half to this (day-macros' `observable_impls!`),
 // reached by this crate's name so a model crate needs no day-macros dependency of its own.
@@ -539,6 +541,103 @@ pub trait SqliteConnection: 'static {
             DbErrorKind::Unsupported,
             "this driver does not report column names",
         ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed rows
+// ---------------------------------------------------------------------------
+
+/// A value decoded from one result row, by position: what [`ModelContainer::query_rows`],
+/// [`ModelContainer::live_rows`] and [`SqliteConnectionExt::query_as`] hand back. Tuples of
+/// column types decode their columns in order, and `#[derive(FromRow)]` does the same for a
+/// struct's fields, so the select list names the shape once and nothing indexes by hand.
+///
+/// Each column decodes as a model field does: `NULL` reads as the type's default, and an
+/// `Option<T>` keeps it apart. A column that holds a value its type cannot take is an error,
+/// never a silent zero.
+pub trait FromRow: Sized {
+    /// Decode `row`.
+    ///
+    /// # Errors
+    /// Returns a decoding error when a column holds a value its type cannot take.
+    fn from_row(row: &dyn Row) -> Result<Self, DbError>;
+}
+
+/// Every column of the row, undecoded.
+impl FromRow for Vec<Value> {
+    fn from_row(row: &dyn Row) -> Result<Self, DbError> {
+        Ok((0..row.len()).map(|i| row.get(i)).collect())
+    }
+}
+
+macro_rules! tuple_from_row {
+    ($(($($t:ident $i:tt),+))*) => {$(
+        impl<$($t: ColumnValue + Default),+> FromRow for ($($t,)+) {
+            fn from_row(row: &dyn Row) -> Result<Self, DbError> {
+                Ok(($(queries::decode_column::<$t>(row.get($i))?,)+))
+            }
+        }
+    )*};
+}
+tuple_from_row! {
+    (A 0)
+    (A 0, B 1)
+    (A 0, B 1, C 2)
+    (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11)
+}
+
+/// Typed reads on any connection: the bare connection a migration step, a sync adapter or
+/// [`ModelContainer::with_connection`] hands over.
+pub trait SqliteConnectionExt {
+    /// Run `sql` and decode every row.
+    ///
+    /// # Errors
+    /// Returns the engine's error when the statement fails, or the first row's decoding
+    /// error.
+    fn query_as<T: FromRow>(&mut self, sql: &str, params: &[Value]) -> Result<Vec<T>, DbError>;
+
+    /// Run `sql` and decode its first row, `None` when it returns none.
+    ///
+    /// # Errors
+    /// Returns the engine's error when the statement fails, or the row's decoding error.
+    fn query_one<T: FromRow>(&mut self, sql: &str, params: &[Value]) -> Result<Option<T>, DbError>;
+}
+
+impl<C: SqliteConnection + ?Sized> SqliteConnectionExt for C {
+    fn query_as<T: FromRow>(&mut self, sql: &str, params: &[Value]) -> Result<Vec<T>, DbError> {
+        let mut out = Vec::new();
+        let mut failed = None;
+        self.query(sql, params, &mut |row| {
+            if failed.is_none() {
+                match T::from_row(row) {
+                    Ok(v) => out.push(v),
+                    Err(e) => failed = Some(e),
+                }
+            }
+        })?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    fn query_one<T: FromRow>(&mut self, sql: &str, params: &[Value]) -> Result<Option<T>, DbError> {
+        let mut first = None;
+        self.query(sql, params, &mut |row| {
+            if first.is_none() {
+                first = Some(T::from_row(row));
+            }
+        })?;
+        first.transpose()
     }
 }
 
@@ -4887,6 +4986,8 @@ struct QueryState {
     /// run `SELECT COUNT(*)`, the badge query, O(1) memory at any result size.
     count_only: bool,
     count: Cell<usize>,
+    /// A [`LiveRows`]: requeries re-run its select and keep typed rows instead of ids.
+    rows: Option<Rc<dyn RowsAnswer>>,
 }
 
 struct RawQuery {
@@ -5241,6 +5342,580 @@ impl<M: Model> QueryBuilder<'_, M> {
 
 /// How many rows [`QueryBuilder::update`] faults and edits between flushes.
 const SET_WRITE_BATCH: usize = 256;
+
+// --- projections and aggregates ---------------------------------------------------------
+
+impl<'c, M: Model> QueryBuilder<'c, M> {
+    /// Read columns and aggregates instead of rows: `select((Song::album(), count()))`, with
+    /// [`Select::group_by`] for one row per group. Nothing faults into the cache; the engine
+    /// computes the answer and only the values come back, so a summary over a large table
+    /// costs one `SELECT` and no memory per row.
+    pub fn select<S: Selection>(self, selection: S) -> Select<'c, M, S> {
+        Select {
+            container: self.container,
+            fetch: self.fetch,
+            selection,
+            group: Vec::new(),
+            _p: std::marker::PhantomData,
+        }
+    }
+
+    /// The largest value of `col` among the matching rows, `None` when none has one: one
+    /// `SELECT MAX(…)`, read once. The next position in an ordered list is
+    /// `max(Item::position())? .map_or(0, |p| p + 1)`.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn max<V: 'static>(self, col: Col<V>) -> Result<Option<V>, DbError> {
+        Ok(self.select(col.max()).try_first()?.flatten())
+    }
+
+    /// The smallest value of `col` among the matching rows, `None` when none has one.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn min<V: 'static>(self, col: Col<V>) -> Result<Option<V>, DbError> {
+        Ok(self.select(col.min()).try_first()?.flatten())
+    }
+
+    /// The total of `col` over the matching rows; zero when there are none.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn sum<V: Default + 'static>(self, col: Col<V>) -> Result<V, DbError> {
+        Ok(self.select(col.sum()).try_first()?.unwrap_or_default())
+    }
+
+    /// How many matching rows hold each value of `col`, ordered by value: one
+    /// `SELECT col, COUNT(*) … GROUP BY col`.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails.
+    pub fn count_by<V: 'static>(self, col: Col<V>) -> Result<Vec<(V, usize)>, DbError> {
+        self.select((col, count())).group_by(col).try_collect()
+    }
+}
+
+/// One item a select can read: a [`Col`] (the stored value) or an [`Agg`] (an aggregate).
+pub trait SelectItem: 'static {
+    /// The decoded value.
+    type Output: 'static;
+    /// The item as SQL sees it.
+    fn expr(&self) -> SelectExpr;
+    /// The table the item's column belongs to; `None` for `COUNT(*)`.
+    fn owner(&self) -> Option<&'static str>;
+    /// Decode the value SQL computed for the item.
+    ///
+    /// # Errors
+    /// Returns the decoding error when the value is not one the item yields.
+    fn decode_value(&self, v: Value) -> Result<Self::Output, DbError>;
+}
+
+impl<V: 'static> SelectItem for Col<V> {
+    type Output = V;
+    fn expr(&self) -> SelectExpr {
+        SelectExpr::Column(self.column)
+    }
+    fn owner(&self) -> Option<&'static str> {
+        Some(self.owner)
+    }
+    fn decode_value(&self, v: Value) -> Result<V, DbError> {
+        self.decode(v)
+    }
+}
+
+impl<V: 'static> SelectItem for Agg<V> {
+    type Output = V;
+    fn expr(&self) -> SelectExpr {
+        self.expr.clone()
+    }
+    fn owner(&self) -> Option<&'static str> {
+        self.owner
+    }
+    fn decode_value(&self, v: Value) -> Result<V, DbError> {
+        self.decode(v)
+    }
+}
+
+/// What a select reads: one [`SelectItem`], or a tuple of up to twelve, decoded into the
+/// matching value or tuple.
+pub trait Selection: 'static {
+    /// One result row, decoded.
+    type Output: 'static;
+    /// The items, in select-list order.
+    fn exprs(&self) -> Vec<SelectExpr>;
+    /// Each item's table, in select-list order.
+    fn owners(&self) -> Vec<Option<&'static str>>;
+    /// Decode one result row.
+    ///
+    /// # Errors
+    /// Returns the decoding error of the first item that cannot take its value.
+    fn decode(&self, row: &dyn Row) -> Result<Self::Output, DbError>;
+}
+
+impl<A: SelectItem> Selection for A {
+    type Output = A::Output;
+    fn exprs(&self) -> Vec<SelectExpr> {
+        vec![self.expr()]
+    }
+    fn owners(&self) -> Vec<Option<&'static str>> {
+        vec![self.owner()]
+    }
+    fn decode(&self, row: &dyn Row) -> Result<A::Output, DbError> {
+        self.decode_value(row.get(0))
+    }
+}
+
+macro_rules! tuple_selection {
+    ($(($($t:ident $i:tt),+))*) => {$(
+        impl<$($t: SelectItem),+> Selection for ($($t,)+) {
+            type Output = ($($t::Output,)+);
+            fn exprs(&self) -> Vec<SelectExpr> {
+                vec![$(self.$i.expr()),+]
+            }
+            fn owners(&self) -> Vec<Option<&'static str>> {
+                vec![$(self.$i.owner()),+]
+            }
+            fn decode(&self, row: &dyn Row) -> Result<Self::Output, DbError> {
+                Ok(($(self.$i.decode_value(row.get($i))?,)+))
+            }
+        }
+    )*};
+}
+tuple_selection! {
+    (A 0)
+    (A 0, B 1)
+    (A 0, B 1, C 2)
+    (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11)
+}
+
+/// A select over one model's table, from [`QueryBuilder::select`]: read it once
+/// ([`Select::try_collect`]) or keep it live ([`Select::live`]).
+///
+/// Without aggregates it is a projection: one value per matching row, in the query's order
+/// and window. With aggregates and no [`Select::group_by`] it is one summary row; with
+/// `group_by`, one row per distinct group, ordered by the group columns. Aggregates read the
+/// rows the query's window selects, so `limit(10)` totals ten rows.
+pub struct Select<'c, M: Model, S: Selection> {
+    container: &'c ModelContainer,
+    fetch: Fetch,
+    selection: S,
+    group: Vec<(&'static str, &'static str)>,
+    _p: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: Model, S: Selection> Select<'_, M, S> {
+    /// One result row per distinct value of `col` (call again to group by several columns).
+    #[must_use]
+    pub fn group_by<V>(mut self, col: Col<V>) -> Self {
+        self.group.push((col.column, col.owner));
+        self
+    }
+
+    /// Every result row, read once. Pending writes flush first (with autosave).
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the read fails, the
+    /// decoding error of a value that cannot be read, or an `Unsupported` error for a column
+    /// of another table or an aggregate the driver cannot compute exactly.
+    pub fn try_collect(self) -> Result<Vec<S::Output>, DbError> {
+        self.container.settle_for_read()?;
+        self.container
+            .run_select(M::TABLE, &self.fetch, &self.selection, &self.group)
+    }
+
+    /// The first result row, `None` when there is none. An aggregate without `group_by`
+    /// always has one.
+    ///
+    /// # Errors
+    /// As [`Select::try_collect`].
+    pub fn try_first(mut self) -> Result<Option<S::Output>, DbError> {
+        let aggregate =
+            !self.group.is_empty() || self.selection.exprs().iter().any(SelectExpr::is_aggregate);
+        if !aggregate {
+            // A projection's first row is the query's first match.
+            self.fetch.limit = Some(self.fetch.limit.unwrap_or(1).min(1));
+        }
+        Ok(self.try_collect()?.into_iter().next())
+    }
+
+    /// Keep the answer live: it re-reads after a flush that can change it, and readers of
+    /// [`LiveRows::get`] re-run only when the rows differ. A write moves it when it inserts
+    /// or deletes a row of the table, or sets a column the query filters, sorts, selects,
+    /// aggregates or groups by; relations the predicate crosses are watched as a live
+    /// query's are.
+    pub fn live(self) -> LiveRows<S::Output>
+    where
+        S::Output: PartialEq,
+    {
+        let Select {
+            container,
+            fetch,
+            selection,
+            group,
+            ..
+        } = self;
+        let exprs = selection.exprs();
+        let mut columns = Vec::new();
+        let mut deps = fetch.clone();
+        for e in &exprs {
+            e.columns(&mut columns);
+            if let SelectExpr::CountWhere(p) = e {
+                deps = deps.filter(p.clone());
+            }
+        }
+        for (c, _) in &group {
+            if !columns.contains(c) {
+                columns.push(c);
+            }
+        }
+        let store_id = container.cache::<M>().store_id();
+        let query = fetch.clone();
+        container.install_rows(
+            store_id,
+            M::TABLE,
+            fetch,
+            &deps,
+            &columns,
+            None,
+            Box::new(move |c: &ModelContainer| c.run_select(M::TABLE, &query, &selection, &group)),
+        )
+    }
+}
+
+/// The re-run behind a [`LiveRows`]: the query and its last answer, behind a type-erased
+/// handle the change sink can drive.
+struct RowsCell<T> {
+    rows: RefCell<Vec<T>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "one boxed closure over the container, named once here"
+    )]
+    run: Box<dyn Fn(&ModelContainer) -> Result<Vec<T>, DbError>>,
+}
+
+trait RowsAnswer {
+    /// Re-read; whether the rows changed.
+    fn rerun(&self, container: &ModelContainer) -> Result<bool, DbError>;
+}
+
+impl<T: PartialEq> RowsAnswer for RowsCell<T> {
+    fn rerun(&self, container: &ModelContainer) -> Result<bool, DbError> {
+        let rows = (self.run)(container)?;
+        if *self.rows.borrow() == rows {
+            return Ok(false);
+        }
+        *self.rows.borrow_mut() = rows;
+        Ok(true)
+    }
+}
+
+/// Rows kept current against the change log: a [`Select::live`] or a
+/// [`ModelContainer::live_rows`]. Reading is tracked, and the version only moves when a
+/// re-read answers differently, so a view over a summary redraws when the summary changes
+/// and not on every save. A failed re-read keeps the previous rows and reports on
+/// [`LiveRows::error`]. Clone shares the same rows.
+pub struct LiveRows<T: 'static> {
+    state: Rc<QueryState>,
+    cell: Rc<RowsCell<T>>,
+    container: ModelContainer,
+}
+
+impl<T> Clone for LiveRows<T> {
+    fn clone(&self) -> Self {
+        LiveRows {
+            state: self.state.clone(),
+            cell: self.cell.clone(),
+            container: self.container.clone(),
+        }
+    }
+}
+
+impl<T: Clone + 'static> LiveRows<T> {
+    /// The rows, as a tracked read: the caller re-runs when they change, and only then.
+    pub fn get(&self) -> Vec<T> {
+        self.with(<[T]>::to_vec)
+    }
+
+    /// The first row, as a tracked read: the form for a one-row aggregate.
+    pub fn first(&self) -> Option<T> {
+        self.with(|rows| rows.first().cloned())
+    }
+
+    /// Untracked snapshot: reactively silent, still current.
+    pub fn get_untracked(&self) -> Vec<T> {
+        self.refresh_if_stale();
+        self.cell.rows.borrow().clone()
+    }
+}
+
+impl<T: 'static> LiveRows<T> {
+    /// Read the rows in place, as a tracked read, without cloning them.
+    pub fn with<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        self.refresh_if_stale();
+        let _ = self.state.version.get();
+        f(&self.cell.rows.borrow())
+    }
+
+    /// Read the rows in place, untracked: reactively silent, still current.
+    pub fn with_untracked<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        self.refresh_if_stale();
+        f(&self.cell.rows.borrow())
+    }
+
+    /// The rows, checked: the last read's error instead of the rows it left behind.
+    ///
+    /// # Errors
+    /// Returns the error of the last read when it failed.
+    pub fn try_with<R>(&self, f: impl FnOnce(&[T]) -> R) -> Result<R, DbError> {
+        let r = self.with(f);
+        match self.state.error.get() {
+            Some(e) => Err(e),
+            None => Ok(r),
+        }
+    }
+
+    /// The last read's error; `None` once a read succeeds again.
+    pub fn error(&self) -> day_reactive::Signal<Option<DbError>> {
+        self.state.error
+    }
+
+    /// Re-read now: after external SQL the change log never saw, or to retry a failed read.
+    pub fn refresh(&self) {
+        self.state.needs_sql.set(true);
+        self.refresh_if_stale();
+    }
+
+    fn refresh_if_stale(&self) {
+        if !self.state.needs_sql.get() {
+            return;
+        }
+        if self.container.inner.autosave.get() {
+            let _ = self.container.save();
+        }
+        if self.state.needs_sql.replace(false) {
+            self.container.requery(&self.state);
+        }
+    }
+}
+
+/// The store id a raw live read registers under: no model's store, so only its declared
+/// tables can make it stale.
+const RAW_ROWS_STORE: u64 = u64::MAX;
+
+impl ModelContainer {
+    /// Run raw SQL once and decode every row: `query_rows::<(String, i64)>("SELECT …", &[])`.
+    /// Pending writes flush first (with autosave). The escape hatch for what the typed
+    /// builders do not say: a join, a CTE, an expression.
+    ///
+    /// # Errors
+    /// Returns the storage error when pending writes cannot be saved or the statement fails,
+    /// or the first row's decoding error.
+    pub fn query_rows<T: FromRow>(&self, sql: &str, params: &[Value]) -> Result<Vec<T>, DbError> {
+        self.settle_for_read()?;
+        self.conn().query_as(sql, params)
+    }
+
+    /// [`ModelContainer::query_rows`], the first row only; `None` when there is none.
+    ///
+    /// # Errors
+    /// As [`ModelContainer::query_rows`].
+    pub fn query_row<T: FromRow>(&self, sql: &str, params: &[Value]) -> Result<Option<T>, DbError> {
+        self.settle_for_read()?;
+        self.conn().query_one(sql, params)
+    }
+
+    /// Raw SQL, live: decoded rows re-read whenever a flush touches one of `tables`, the same
+    /// rule as [`ModelContainer::query_raw`]. Name every table the statement reads; a write to
+    /// an unnamed one leaves the rows stale until [`LiveRows::refresh`].
+    pub fn live_rows<T: FromRow + PartialEq + 'static>(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<Value>,
+        tables: &[&str],
+    ) -> LiveRows<T> {
+        let sql = sql.into();
+        let raw = RawQuery {
+            sql: sql.clone(),
+            params: params.clone(),
+            tables: tables
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
+        };
+        self.install_rows(
+            RAW_ROWS_STORE,
+            "",
+            Fetch::new(),
+            &Fetch::new(),
+            &[],
+            Some(raw),
+            Box::new(move |c: &ModelContainer| c.conn().query_as(&sql, &params)),
+        )
+    }
+
+    /// Register a [`LiveRows`] and seed it. `fetch` is the query its own-table gating reads;
+    /// `deps` adds predicates whose relations must be watched (a `count_where`'s); `columns`
+    /// are the further columns of the table whose write can change the answer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one internal constructor shared by the typed and the raw forms"
+    )]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the boxed re-run closure, named once here"
+    )]
+    fn install_rows<T: PartialEq + 'static>(
+        &self,
+        store_id: u64,
+        table: &'static str,
+        fetch: Fetch,
+        deps: &Fetch,
+        columns: &[&'static str],
+        raw: Option<RawQuery>,
+        run: Box<dyn Fn(&ModelContainer) -> Result<Vec<T>, DbError>>,
+    ) -> LiveRows<T> {
+        let cell = Rc::new(RowsCell {
+            rows: RefCell::new(Vec::new()),
+            run,
+        });
+        let state = Rc::new(QueryState {
+            store_id,
+            table,
+            watches: RefCell::new(Vec::new()),
+            local_extra: RefCell::new(Vec::new()),
+            set: RefCell::new(ResultSet::new(fetch)),
+            version: day_reactive::Scope::detached().enter(|| day_reactive::Signal::new(0)),
+            pending: RefCell::new(QueryEvents::None),
+            needs_sql: Cell::new(false),
+            pending_commit: Cell::new(!self.inner.dirty.borrow().is_empty()),
+            error: day_reactive::Scope::detached().enter(|| day_reactive::Signal::new(None)),
+            raw,
+            count_only: false,
+            count: Cell::new(0),
+            rows: Some(cell.clone() as Rc<dyn RowsAnswer>),
+        });
+        if state.raw.is_none() {
+            self.rewire_watches(&state, deps);
+            let mut extra = state.local_extra.borrow_mut();
+            for c in columns {
+                if !extra.contains(c) {
+                    extra.push(c);
+                }
+            }
+        }
+        self.inner.queries.borrow_mut().push(Rc::downgrade(&state));
+        if self.inner.autosave.get() && !self.inner.dirty.borrow().is_empty() {
+            let _ = self.save();
+        }
+        self.requery(&state);
+        LiveRows {
+            state,
+            cell,
+            container: self.clone(),
+        }
+    }
+
+    /// Answer a select over `table`: compiled, or, for a projection on a driver without
+    /// `day_fold`, the fallback's matching keys and then their columns.
+    fn run_select<S: Selection>(
+        &self,
+        table: &'static str,
+        fetch: &Fetch,
+        selection: &S,
+        group: &[(&'static str, &'static str)],
+    ) -> Result<Vec<S::Output>, DbError> {
+        let exprs = selection.exprs();
+        let foreign = selection
+            .owners()
+            .into_iter()
+            .flatten()
+            .chain(group.iter().map(|(_, owner)| *owner))
+            .find(|owner| *owner != table);
+        if let Some(owner) = foreign {
+            return Err(DbError::new(
+                DbErrorKind::Unsupported,
+                format!("a select over `{table}` names a column of `{owner}`"),
+            ));
+        }
+        let aggregate = !group.is_empty() || exprs.iter().any(SelectExpr::is_aggregate);
+        if self.table_detached(table) {
+            // An empty catalog: no groups, no rows, and one summary row of empty aggregates.
+            return if aggregate && group.is_empty() {
+                Ok(vec![selection.decode(&vec![Value::Null; exprs.len()])?])
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        let group_cols: Vec<&'static str> = group.iter().map(|(c, _)| *c).collect();
+        let snapshot = self.sql_snapshot();
+        match compile_select(table, fetch, &exprs, &group_cols, &snapshot) {
+            Ok(q) => self
+                .conn()
+                .query_as::<Vec<Value>>(&q.sql, &q.params)?
+                .iter()
+                .map(|row| selection.decode(row))
+                .collect(),
+            Err(CompileErr::NeedsFold) if !aggregate => {
+                self.select_fallback(table, fetch, &exprs, &snapshot, selection)
+            }
+            Err(CompileErr::NeedsFold) => Err(DbError::new(
+                DbErrorKind::Unsupported,
+                "an aggregate over a case-insensitive predicate needs the driver's day_fold \
+                 function; aggregate in Rust over a projection instead",
+            )),
+            Err(e) => Err(DbError::new(DbErrorKind::Unsupported, e.message())),
+        }
+    }
+
+    /// A projection on a driver without `day_fold`: the fallback decides which keys match,
+    /// in order and window, and their columns are read by key.
+    fn select_fallback<S: Selection>(
+        &self,
+        table: &'static str,
+        fetch: &Fetch,
+        exprs: &[SelectExpr],
+        snapshot: &SqlSnapshot,
+        selection: &S,
+    ) -> Result<Vec<S::Output>, DbError> {
+        let keys = self.answer_fetch(table, fetch)?;
+        let key = ident(&snapshot.key_of(table).unwrap_or_default());
+        let t = snapshot.table_sql(table);
+        let list: Vec<String> = exprs
+            .iter()
+            .filter_map(|e| match e {
+                SelectExpr::Column(c) => Some(format!("{t}.{}", ident(c))),
+                _ => None,
+            })
+            .collect();
+        let mut by_key: HashMap<u64, Vec<Value>> = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {t}.{key}, {} FROM {t} WHERE {t}.{key} IN ({marks})",
+                list.join(", ")
+            );
+            let params: Vec<Value> = chunk.iter().map(|h| key_param(*h)).collect();
+            self.conn().query(&sql, &params, &mut |row| {
+                if let Some(h) = value_to_handle(&row.get(0)) {
+                    by_key.insert(h, (1..row.len()).map(|i| row.get(i)).collect());
+                }
+            })?;
+        }
+        keys.iter()
+            .filter_map(|h| by_key.get(h))
+            .map(|row| selection.decode(row))
+            .collect()
+    }
+}
 
 /// What [`ModelContainer::put`] did with the row it was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6093,6 +6768,7 @@ impl ModelContainer {
             raw,
             count_only,
             count: Cell::new(0),
+            rows: None,
         });
         self.rewire_watches(&state, fetch);
         self.inner.queries.borrow_mut().push(Rc::downgrade(&state));
@@ -6393,6 +7069,23 @@ impl ModelContainer {
 
     /// One requery: answer through the engine, adopt, narrate.
     fn requery(&self, state: &Rc<QueryState>) {
+        if let Some(rows) = &state.rows {
+            match rows.rerun(self) {
+                Ok(changed) => {
+                    state.error.set(None);
+                    if changed {
+                        state
+                            .version
+                            .set(state.version.get_untracked().wrapping_add(1));
+                    }
+                }
+                Err(error) => {
+                    self.inner.error.set(Some(error.to_string()));
+                    state.error.set(Some(error));
+                }
+            }
+            return;
+        }
         if state.count_only {
             let n = self.answer_count(state);
             if n != state.count.get() {

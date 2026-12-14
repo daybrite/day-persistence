@@ -558,6 +558,84 @@ batch's writes flush before the next faults, so a set larger than the cache neve
 resident at once. Both decide the set before acting: an edit that moves a row out of the
 predicate does not change which rows are visited. Both return how many rows they acted on.
 
+### Projections and aggregates
+
+`select` reads values instead of rows. The engine computes the answer and only the values
+come back, so nothing faults into the cache and a summary over a large table costs one
+statement:
+
+```rust
+use day_persistence::{count, count_where};
+
+// Scalars, read once.
+let next = container.query::<Feed>().max(Feed::position())?.map_or(0, |p| p + 1);
+let total = container.query::<Track>().filter(Track::album_key().eq(key)).sum(Track::duration())?;
+let per_feed = container.query::<Article>().count_by(Article::feed())?;   // Vec<(One<Feed>, usize)>
+
+// A projection: one tuple per match, in the query's order and window.
+let titles = container.query::<Track>().sort(Track::title().asc())
+    .select((Track::id(), Track::title()))
+    .try_collect()?;                                                      // Vec<(u64, String)>
+
+// One summary row per group, kept live.
+let stats = container.query::<Article>()
+    .select((Article::feed(), count_where(Article::is_read().eq(false)), count(),
+             Article::published().max()))
+    .group_by(Article::feed())
+    .live();
+list(move || stats.get(), …);
+```
+
+A select item is a column (`Track::title()`) or an aggregate over one: `count()`,
+`count_where(pred)`, and on any column `max()`, `min()` (both `Option`, `None` when no row has
+a value), `sum()` (zero over no rows), `avg()` and `count_distinct()`. Values decode through
+the column's codec, so a projected value equals the one the model holds. Without an aggregate
+a select is a projection: one value per match, in the query's sort and window. With one, it is
+a single summary row, or one row per group with `group_by(col)` (call it again to group by
+several columns), ordered by the group columns. An aggregate reads the rows the window selects,
+so `limit(10).sum(…)` totals ten rows. Every column must belong to the queried table; a
+relation predicate filters a select as it filters a query.
+
+`live()` keeps a select current. It re-reads after a flush that inserts or deletes a row of the
+table, or sets a column it filters, sorts, selects, aggregates or groups by; relations its
+predicates cross are watched as a live query's are. A write to any other column costs nothing.
+Readers of `get()`, `first()` or `with(…)` re-run only when the answer differs from the last
+one. A failed re-read keeps the previous rows and reports on `error()`.
+
+On a driver without `day_fold` (the web), a projection under a case-insensitive predicate takes
+the exact fallback path. An aggregate under one is refused with `Unsupported`, never estimated:
+aggregate in Rust over a projection instead.
+
+### Raw rows
+
+What the typed builders do not express (a join, a CTE, an expression) reads through raw SQL,
+decoded by position into anything that implements `FromRow`: a tuple of column types, or a
+struct with `#[derive(FromRow)]`, whose fields take the columns in declaration order.
+
+```rust
+#[derive(FromRow, Clone, PartialEq)]
+struct Group {
+    key: u64,
+    name: String,
+    tracks: i64,
+    #[model(json)]
+    genres: Vec<String>,
+}
+
+let rows: Vec<(String, i64)> = container.query_rows("SELECT genre, COUNT(*) FROM tracks GROUP BY 1", &[])?;
+let newest: Option<(i64,)> = container.query_row("SELECT MAX(added) FROM tracks", &[])?;
+let groups = container.live_rows::<Group>(GROUPS_SQL, vec![], &["tracks"]);   // LiveRows<Group>
+
+// The same decoding on a bare connection: a migration step, a sync adapter.
+container.try_with_connection(|conn| conn.query_as::<(u64, String)>(sql, &params))?;
+```
+
+Each column decodes as a model field does: a stored `NULL` reads as the type's default, an
+`Option<T>` keeps it apart, and a value the type cannot take is a `Decode` error.
+`#[model(with = …)]` and `#[model(json)]` select a codec, and `#[model(transient)]` leaves a
+field at its default without reading a column. `live_rows` re-reads whenever a flush touches
+one of the named tables, the rule `query_raw` follows; name every table the statement reads.
+
 ### The predicate vocabulary
 
 Comparisons (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `between`), text (`contains`, `contains_ci`,
@@ -675,8 +753,9 @@ order until the app's `Reorder` closure writes the new ranks, and the requery th
 move, so the list neither splices nor reloads (`tests/ui_autosave.rs`).
 
 There are three tiers of SQL access, each with its own price: the typed builder (incremental,
-the default); `query_raw::<M>(sql, params, &["tables"])`, a read-only SELECT of ids, re-run
-whole whenever a flush touches a named table; and `with_connection(|conn| …)`, the driver's
+the default); raw reads declared with their tables, `query_raw::<M>(sql, params, &["tables"])`
+for ids and `live_rows::<T>(sql, params, &["tables"])` for decoded rows, each re-run whole
+whenever a flush touches a named table; and `with_connection(|conn| …)`, the driver's
 connection for maintenance and imports, whose writes bypass the change log entirely. Call
 `rescan()` afterward: it re-reads the resident rows from the file (without re-marking them
 dirty) and re-runs every query, at O(working set + results), never O(table).

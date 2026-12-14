@@ -461,6 +461,19 @@ pub(crate) fn compile_fetch(
 ) -> Result<SqlQuery, CompileErr> {
     let key = ident(&idx.key_of(table).ok_or(CompileErr::Unwired("", ""))?);
     let t = idx.table_sql(table);
+    compile_fetch_list(table, fetch, idx, &format!("{t}.{key}"))
+}
+
+/// [`compile_fetch`] selecting `list` (columns of the table, already qualified) instead of
+/// the key: a projection in the fetch's order and window.
+fn compile_fetch_list(
+    table: &str,
+    fetch: &Fetch,
+    idx: &dyn SqlIndex,
+    list: &str,
+) -> Result<SqlQuery, CompileErr> {
+    let key = ident(&idx.key_of(table).ok_or(CompileErr::Unwired("", ""))?);
+    let t = idx.table_sql(table);
     let mut params = Vec::new();
     let mut aliases = 0usize;
     let by_rank = fetch.sort.iter().any(|s| s.by_rank);
@@ -500,7 +513,7 @@ pub(crate) fn compile_fetch(
         &mut aliases,
     )?;
 
-    let mut sql = format!("SELECT {t}.{key} FROM {from}");
+    let mut sql = format!("SELECT {list} FROM {from}");
     if where_clause != "1" {
         let _ = write!(sql, " WHERE {where_clause}");
     }
@@ -1020,6 +1033,7 @@ pub struct Col<V: 'static> {
     /// happen to name a field alike.
     pub owner: &'static str,
     encode: fn(&V) -> Value,
+    decode: fn(Value) -> Result<V, crate::DbError>,
 }
 
 impl<V> Clone for Col<V> {
@@ -1098,22 +1112,54 @@ pub fn encode_column<T: crate::ColumnValue>(v: &T) -> Value {
     v.to_sqlite_value()
 }
 
+/// The decoder a plain (codec-less) field's [`Col`] carries: the row fault's own rule, so a
+/// projected value equals the one the model would hold. `NULL` reads as the type's default.
+///
+/// # Errors
+/// Returns a decoding error when `v` is not a value `T` stores.
+pub fn decode_column<T: crate::ColumnValue + Default>(v: Value) -> Result<T, crate::DbError> {
+    match v {
+        Value::Null => Ok(T::default()),
+        v => T::from_sqlite_value(v),
+    }
+}
+
+/// The decoder a codec field's [`Col`] carries: [`decode_column`] through the codec.
+///
+/// # Errors
+/// Returns the codec's decoding error.
+pub fn decode_codec<C: crate::ValueCodec<T>, T: Default>(v: Value) -> Result<T, crate::DbError> {
+    match v {
+        Value::Null => Ok(T::default()),
+        v => C::from_sqlite_value(v),
+    }
+}
+
 impl<V> Col<V> {
     pub const fn new(
         column: &'static str,
         field: &'static str,
         owner: &'static str,
         encode: fn(&V) -> Value,
+        decode: fn(Value) -> Result<V, crate::DbError>,
     ) -> Col<V> {
         Col {
             column,
             field,
             owner,
             encode,
+            decode,
         }
     }
     fn enc(&self, v: &V) -> Value {
         (self.encode)(v)
+    }
+    /// Decode a value this column stored, through its codec: what a projection reads.
+    ///
+    /// # Errors
+    /// Returns the decoding error when `v` is not a value this column stores.
+    pub fn decode(&self, v: Value) -> Result<V, crate::DbError> {
+        (self.decode)(v)
     }
     pub fn eq(self, v: impl std::borrow::Borrow<V>) -> Pred {
         Pred::Eq(self.column, self.enc(v.borrow()))
@@ -1176,6 +1222,264 @@ impl<V> Col<V> {
     pub fn desc(self) -> Sort {
         Sort::desc(self.column)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Projections and aggregates
+// ---------------------------------------------------------------------------
+
+/// One item of a select list, as the SQL compiler sees it: a column of the queried table, or
+/// an aggregate over one. What [`Col`] and [`Agg`] describe themselves as.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelectExpr {
+    /// The column's stored value.
+    Column(&'static str),
+    /// `COUNT(*)`: how many rows.
+    Count,
+    /// How many rows the predicate selects: `COUNT(CASE WHEN … THEN 1 END)`.
+    CountWhere(Pred),
+    /// `COUNT(DISTINCT column)`: how many distinct non-NULL values.
+    CountDistinct(&'static str),
+    /// `MAX(column)`.
+    Max(&'static str),
+    /// `MIN(column)`.
+    Min(&'static str),
+    /// `SUM(column)`.
+    Sum(&'static str),
+    /// `AVG(column)`.
+    Avg(&'static str),
+}
+
+impl SelectExpr {
+    /// Whether the item folds many rows into one value.
+    pub fn is_aggregate(&self) -> bool {
+        !matches!(self, SelectExpr::Column(_))
+    }
+
+    /// The columns of the queried table this item reads, appended to `out` (deduplicated): a
+    /// write to any other column cannot change it.
+    pub fn columns(&self, out: &mut Vec<&'static str>) {
+        match self {
+            SelectExpr::Count => {}
+            SelectExpr::CountWhere(p) => p.columns(out),
+            SelectExpr::Column(c)
+            | SelectExpr::CountDistinct(c)
+            | SelectExpr::Max(c)
+            | SelectExpr::Min(c)
+            | SelectExpr::Sum(c)
+            | SelectExpr::Avg(c) => {
+                if !out.contains(c) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+}
+
+/// An aggregate in a select list: what `Song::plays().sum()`, `count()` and
+/// `Song::year().max()` return. `V` is the decoded result.
+pub struct Agg<V: 'static> {
+    pub(crate) expr: SelectExpr,
+    /// The table the aggregated column belongs to; `None` for `COUNT(*)`.
+    pub(crate) owner: Option<&'static str>,
+    decode: std::rc::Rc<dyn Fn(Value) -> Result<V, crate::DbError>>,
+}
+
+impl<V> Clone for Agg<V> {
+    fn clone(&self) -> Self {
+        Agg {
+            expr: self.expr.clone(),
+            owner: self.owner,
+            decode: self.decode.clone(),
+        }
+    }
+}
+
+impl<V> std::fmt::Debug for Agg<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agg")
+            .field("expr", &self.expr)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V> Agg<V> {
+    fn new(
+        expr: SelectExpr,
+        owner: Option<&'static str>,
+        decode: impl Fn(Value) -> Result<V, crate::DbError> + 'static,
+    ) -> Agg<V> {
+        Agg {
+            expr,
+            owner,
+            decode: std::rc::Rc::new(decode),
+        }
+    }
+
+    /// Decode the value SQL computed for this aggregate.
+    ///
+    /// # Errors
+    /// Returns the decoding error when the value is not one this aggregate yields.
+    pub fn decode(&self, v: Value) -> Result<V, crate::DbError> {
+        (self.decode)(v)
+    }
+
+    /// The SQL form of this aggregate, for the compiler.
+    pub fn expr(&self) -> &SelectExpr {
+        &self.expr
+    }
+}
+
+/// A row count, whatever the stored value: `NULL` (an empty group) reads as zero.
+fn decode_count(v: Value) -> Result<usize, crate::DbError> {
+    match v {
+        Value::Null => Ok(0),
+        v => Ok(usize::try_from(v.as_int()?).unwrap_or(0)),
+    }
+}
+
+/// How many rows: `COUNT(*)`, in a select list.
+pub fn count() -> Agg<usize> {
+    Agg::new(SelectExpr::Count, None, decode_count)
+}
+
+/// How many rows `pred` selects, in a select list: the per-group form of a filtered count, so
+/// one grouped read answers "unread of total" for every group.
+pub fn count_where(pred: Pred) -> Agg<usize> {
+    Agg::new(SelectExpr::CountWhere(pred), None, decode_count)
+}
+
+impl<V: 'static> Col<V> {
+    /// The largest stored value, `None` when no row has one. Compares in the column's stored
+    /// form, the order [`Col::desc`] sorts by.
+    pub fn max(self) -> Agg<Option<V>> {
+        Agg::new(
+            SelectExpr::Max(self.column),
+            Some(self.owner),
+            move |v| match v {
+                Value::Null => Ok(None),
+                v => (self.decode)(v).map(Some),
+            },
+        )
+    }
+
+    /// The smallest stored value, `None` when no row has one.
+    pub fn min(self) -> Agg<Option<V>> {
+        Agg::new(
+            SelectExpr::Min(self.column),
+            Some(self.owner),
+            move |v| match v {
+                Value::Null => Ok(None),
+                v => (self.decode)(v).map(Some),
+            },
+        )
+    }
+
+    /// The total of the stored values; an empty set totals the type's default (zero).
+    pub fn sum(self) -> Agg<V> {
+        Agg::new(SelectExpr::Sum(self.column), Some(self.owner), self.decode)
+    }
+
+    /// The mean of the stored values, `None` when no row has one.
+    pub fn avg(self) -> Agg<Option<f64>> {
+        Agg::new(
+            SelectExpr::Avg(self.column),
+            Some(self.owner),
+            |v| match v {
+                Value::Null => Ok(None),
+                v => v.as_real().map(Some),
+            },
+        )
+    }
+
+    /// How many distinct non-`NULL` values the column holds.
+    pub fn count_distinct(self) -> Agg<usize> {
+        Agg::new(
+            SelectExpr::CountDistinct(self.column),
+            Some(self.owner),
+            decode_count,
+        )
+    }
+}
+
+/// Compile a select over `table`: the fetch's predicate, then either a projection (columns
+/// only: the fetch's order and window, as [`compile_fetch`] answers ids) or an aggregate
+/// (`group` columns, or none for one summary row). An aggregate reads the rows the fetch's
+/// window selects, so `limit(10)` totals ten rows; groups come back ordered by the group
+/// columns, ascending.
+pub(crate) fn compile_select(
+    table: &str,
+    fetch: &Fetch,
+    items: &[SelectExpr],
+    group: &[&'static str],
+    idx: &dyn SqlIndex,
+) -> Result<SqlQuery, CompileErr> {
+    let t = idx.table_sql(table);
+    let aggregate = !group.is_empty() || items.iter().any(SelectExpr::is_aggregate);
+    if !aggregate {
+        // No aggregate: every item is a column.
+        let list = items
+            .iter()
+            .filter_map(|e| match e {
+                SelectExpr::Column(c) => Some(format!("{t}.{}", ident(c))),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return compile_fetch_list(table, fetch, idx, &list);
+    }
+
+    let key = ident(&idx.key_of(table).ok_or(CompileErr::Unwired("", ""))?);
+    let mut params = Vec::new();
+    let mut aliases = 0usize;
+    let ctx = SqlCtx {
+        idx,
+        skip_matches: false,
+    };
+    let col = |c: &str| format!("{t}.{}", ident(c));
+    let mut list = Vec::with_capacity(items.len());
+    for e in items {
+        list.push(match e {
+            SelectExpr::Column(c) => col(c),
+            SelectExpr::Count => "COUNT(*)".into(),
+            SelectExpr::CountWhere(p) => {
+                let w = pred_sql(p, table, &t, &key, &ctx, &mut params, &mut aliases)?;
+                format!("COUNT(CASE WHEN {w} THEN 1 END)")
+            }
+            SelectExpr::CountDistinct(c) => format!("COUNT(DISTINCT {})", col(c)),
+            SelectExpr::Max(c) => format!("MAX({})", col(c)),
+            SelectExpr::Min(c) => format!("MIN({})", col(c)),
+            SelectExpr::Sum(c) => format!("SUM({})", col(c)),
+            SelectExpr::Avg(c) => format!("AVG({})", col(c)),
+        });
+    }
+    // A window selects rows before they fold: the windowed id query, as a subquery. Without
+    // one, the predicate filters directly (a rank sort orders nothing an aggregate keeps).
+    let where_clause = if fetch.limit.is_some() || fetch.offset.is_some() {
+        let inner = compile_fetch(table, fetch, idx)?;
+        params.extend(inner.params);
+        format!("{t}.{key} IN ({})", inner.sql)
+    } else {
+        pred_sql(
+            &fetch.pred,
+            table,
+            &t,
+            &key,
+            &ctx,
+            &mut params,
+            &mut aliases,
+        )?
+    };
+    let mut sql = format!("SELECT {} FROM {t}", list.join(", "));
+    if where_clause != "1" {
+        let _ = write!(sql, " WHERE {where_clause}");
+    }
+    if !group.is_empty() {
+        let cols = group.iter().map(|c| col(c)).collect::<Vec<_>>().join(", ");
+        let _ = write!(sql, " GROUP BY {cols} ORDER BY {cols}");
+    }
+    Ok(SqlQuery { sql, params })
 }
 
 /// What `Trip::fts()` returns when the model declares `#[model(fts(…))]`.

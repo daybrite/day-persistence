@@ -235,3 +235,63 @@ fn external_models_are_read_only() {
 // about when a test never restructures a store directly.
 #[allow(dead_code)]
 fn _uses_op(_: Op) {}
+
+/// Aggregates and projections over an attached table name it through its alias, and a
+/// detached catalog answers as an empty one: no rows, and a summary of nothing.
+#[test]
+fn selects_over_an_attached_table_answer_through_the_alias() {
+    let catalog = temp_path("select");
+    write_catalog(
+        &catalog,
+        &[
+            (JAZZ, "Smooth Jazz", "US", 50),
+            (NEWS, "World News", "GB", 10),
+            (ROCK, "Rock FM", "US", 30),
+        ],
+    );
+    let container = ModelContainer::open(Sqlite::memory(), schema![Favorite]).expect("own store");
+    container
+        .attach_database("catalog", catalog.to_str().expect("utf8"), catalog_schema())
+        .expect("attach");
+    let by_country = container
+        .query::<Station>()
+        .select((
+            Station::country(),
+            day_persistence::count(),
+            Station::votes().sum(),
+        ))
+        .group_by(Station::country())
+        .live();
+    assert_eq!(
+        by_country.get(),
+        vec![("GB".to_string(), 1, 10), ("US".to_string(), 2, 80)]
+    );
+    let names = container
+        .query::<Station>()
+        .sort(Station::votes().desc())
+        .select(Station::name())
+        .try_collect()
+        .expect("names");
+    assert_eq!(names, vec!["Smooth Jazz", "Rock FM", "World News"]);
+
+    container.detach_database("catalog").expect("detach");
+    day_reactive::flush_sync();
+    assert_eq!(by_country.get(), Vec::new());
+    assert_eq!(
+        container
+            .query::<Station>()
+            .select((day_persistence::count(), Station::votes().max()))
+            .try_first()
+            .expect("summary"),
+        Some((0, None))
+    );
+    assert_eq!(
+        container
+            .query::<Station>()
+            .select(Station::name())
+            .try_collect()
+            .expect("names"),
+        Vec::<String>::new()
+    );
+    let _ = std::fs::remove_file(&catalog);
+}
